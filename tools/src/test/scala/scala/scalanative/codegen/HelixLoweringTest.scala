@@ -12711,4 +12711,279 @@ class HelixLoweringTest extends CodeGenSpec {
       }
     }
   }
+
+  @Test def helixUnescapedFreshNullSlotCrossSafepointSatbElisionAndPtrRtti()
+      : Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """import scala.scalanative.unsafe.Ptr
+          |final class ItemBox(val tag: Int)
+          |object Main {
+          |  var sink: Int = 0
+          |  @noinline def makeBox(x: Int): ItemBox = {
+          |    sink += x
+          |    new ItemBox(x)
+          |  }
+          |  @noinline def escapeArr(a: Array[ItemBox]): Int = a.length
+          |  @noinline def takePtr(p: Ptr[Byte]): Ptr[Byte] = p
+          |
+          |  @noinline def sideEffect(x: Int): Int = {
+          |    sink += x
+          |    x
+          |  }
+          |
+          |  @noinline def buildFreshArrayAcrossSafepoints(n: Int): Array[ItemBox] = {
+          |    val arr = new Array[ItemBox](if (n > 3) n else 3)
+          |    arr(0) = makeBox(n)
+          |    if (sideEffect(n) > 0) {
+          |      arr(1) = makeBox(n + 1)
+          |    }
+          |    arr(2) = makeBox(n + 2)
+          |    arr
+          |  }
+          |
+          |  @noinline def overwriteSlotAcrossSafepoint(n: Int): Array[ItemBox] = {
+          |    val arr = new Array[ItemBox](if (n > 2) n else 2)
+          |    arr(0) = makeBox(n)
+          |    if (sideEffect(n) > 0) {
+          |      arr(0) = makeBox(n + 1)
+          |    }
+          |    arr
+          |  }
+          |
+          |  @noinline def storeAfterEscapeAcrossSafepoint(n: Int): Array[ItemBox] = {
+          |    val arr = new Array[ItemBox](if (n > 2) n else 2)
+          |    arr(0) = makeBox(n)
+          |    val _ = escapeArr(arr)
+          |    arr(1) = makeBox(n + 1)
+          |    arr
+          |  }
+          |
+          |  @noinline def selfRefStoreAcrossSafepoint(n: Int): Array[AnyRef] = {
+          |    val arr = new Array[AnyRef](if (n > 3) n else 3)
+          |    arr(0) = makeBox(n)
+          |    arr(1) = arr
+          |    arr(2) = makeBox(n + 1)
+          |    arr
+          |  }
+          |
+          |  def main(args: Array[String]): Unit = {
+          |    val a = buildFreshArrayAcrossSafepoints(args.length)
+          |    val b = overwriteSlotAcrossSafepoint(args.length)
+          |    val c = storeAfterEscapeAcrossSafepoint(args.length)
+          |    val d = selfRefStoreAcrossSafepoint(args.length)
+          |    val p: Ptr[Byte] = null
+          |    val p2 = takePtr(p)
+          |    if (a(0).tag + b(0).tag + c(1).tag == -999 && d(0) != null && d(1) != null && d(2) != null && p2 != null)
+          |      println("x")
+          |  }
+          |}
+          |""".stripMargin
+    )
+
+    Seq(true, false).foreach { compressed =>
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = _.withBaseName("Main")
+          .withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+          .withGarbageCollectorConfig(_.withCompressedReferences(compressed))
+      ) { (config, optimized) =>
+        import scala.concurrent.Await
+        import scala.concurrent.ExecutionContext.Implicits.global
+        import scala.concurrent.duration._
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        implicit val metadata: Metadata =
+          new Metadata(optimized, config, proxies)
+        implicit val logger: build.Logger = config.logger
+
+        val origGenerated = Generate(
+          build.ScalaNative.encodedMainClass(config),
+          optimized.defns ++ proxies
+        )
+        val loweredDefns =
+          Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+        def findDefnByName(defns: Seq[nir.Defn], sub: String): nir.Defn.Define =
+          defns
+            .collectFirst {
+              case d: nir.Defn.Define if d.name.show.contains(sub) => d
+            }
+            .getOrElse(sys.error(s"Missing defn containing $sub"))
+
+        def countSatbCalls(insts: Seq[nir.Inst]): Int =
+          insts.count {
+            case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+                if g == HelixBarriers.GCHelixSatbBarrierName ||
+                  g == HelixBarriers.GCHelixSatbBarrierWideName ||
+                  g == HelixBarriers.GCHelixSatbFastName ||
+                  g == HelixBarriers.GCHelixSatbWideFastName =>
+              true
+            case _ => false
+          }
+
+        def countCardLoads(insts: Seq[nir.Inst]): Int =
+          insts.count {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Elem(
+                    _,
+                    nir.Val.Global(g, _),
+                    Seq(_, nir.Val.Int(idx))
+                  ),
+                  _
+                )
+                if g == HelixBarriers.GCHelixStateName &&
+                  (idx == HelixBarriers.GCHelixStateCardTableBiasIdx.value ||
+                  idx == HelixBarriers.GCHelixStateCardTableIdx.value) =>
+              true
+            case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+                if g == HelixBarriers.GCHelixCardFastName =>
+              true
+            case _ => false
+          }
+
+        def stripSatbCalls(insts: Seq[nir.Inst]): Seq[nir.Inst] =
+          insts.filterNot {
+            case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+                if g == HelixBarriers.GCHelixSatbBarrierName ||
+                  g == HelixBarriers.GCHelixSatbBarrierWideName ||
+                  g == HelixBarriers.GCHelixSatbFastName ||
+                  g == HelixBarriers.GCHelixSatbWideFastName =>
+              true
+            case _ => false
+          }
+
+        // 1. Positive: non-escaping fresh array initializing distinct const slots
+        // across safepoints elides all SATB barriers while preserving Card marks.
+        val buildOrig =
+          findDefnByName(origGenerated, "buildFreshArrayAcrossSafepoints")
+        val buildLow =
+          findDefnByName(loweredDefns, "buildFreshArrayAcrossSafepoints")
+        HelixBarrierVerifier.verify(buildLow, buildOrig.insts, buildLow.insts)
+        assertEquals(
+          "buildFreshArrayAcrossSafepoints must elide SATB on all 3 distinct unwritten const array slots",
+          0,
+          countSatbCalls(buildLow.insts)
+        )
+        assertTrue(
+          "buildFreshArrayAcrossSafepoints must preserve generational card marks after intervening safepoints",
+          countCardLoads(buildLow.insts) >= 1
+        )
+
+        // 2. Negative: second write to the same const slot across a safepoint
+        // must retain SATB, and stripping it must fail HelixBarrierVerifier.
+        val overOrig =
+          findDefnByName(origGenerated, "overwriteSlotAcrossSafepoint")
+        val overLow =
+          findDefnByName(loweredDefns, "overwriteSlotAcrossSafepoint")
+        HelixBarrierVerifier.verify(overLow, overOrig.insts, overLow.insts)
+        assertTrue(
+          "overwriteSlotAcrossSafepoint must retain SATB barrier for second write to arr(0)",
+          countSatbCalls(overLow.insts) >= 1
+        )
+        val exOver = assertThrows(
+          classOf[HelixBarrierVerificationException],
+          () =>
+            HelixBarrierVerifier.verify(
+              overLow,
+              overOrig.insts,
+              stripSatbCalls(overLow.insts)
+            )
+        )
+        assertTrue(
+          s"Stripping SATB on repeated slot overwrite must fail V3/V6, got ${exOver.rule}",
+          exOver.rule == "V3" || exOver.rule == "V6"
+        )
+
+        // 3. Negative: writing an unwritten slot AFTER the array escapes to a call
+        // must retain SATB, and stripping it must fail HelixBarrierVerifier.
+        val escOrig =
+          findDefnByName(origGenerated, "storeAfterEscapeAcrossSafepoint")
+        val escLow =
+          findDefnByName(loweredDefns, "storeAfterEscapeAcrossSafepoint")
+        HelixBarrierVerifier.verify(escLow, escOrig.insts, escLow.insts)
+        assertTrue(
+          "storeAfterEscapeAcrossSafepoint must retain SATB barrier after escapeArr(arr)",
+          countSatbCalls(escLow.insts) >= 1
+        )
+        val exEsc = assertThrows(
+          classOf[HelixBarrierVerificationException],
+          () =>
+            HelixBarrierVerifier.verify(
+              escLow,
+              escOrig.insts,
+              stripSatbCalls(escLow.insts)
+            )
+        )
+        assertTrue(
+          s"Stripping SATB after array escape must fail V3/V6, got ${exEsc.rule}",
+          exEsc.rule == "V3" || exEsc.rule == "V6"
+        )
+
+        // 4. Self-reference store into an unwritten slot of an unescaped fresh
+        // object after a safepoint (e.g. `Query$.<init>`) elides SATB on the
+        // self-store itself (both compressed and wide) and kills unescaped state
+        // so subsequent post-safepoint writes retain SATB.
+        val selfOrig =
+          findDefnByName(origGenerated, "selfRefStoreAcrossSafepoint")
+        val selfLow =
+          findDefnByName(loweredDefns, "selfRefStoreAcrossSafepoint")
+        HelixBarrierVerifier.verify(selfLow, selfOrig.insts, selfLow.insts)
+        assertEquals(
+          s"selfRefStoreAcrossSafepoint (compressed=$compressed) must elide SATB on first & selfRef stores while retaining 1 SATB on afterSelf",
+          1,
+          countSatbCalls(selfLow.insts)
+        )
+        assertTrue(
+          s"selfRefStoreAcrossSafepoint (compressed=$compressed) must preserve card marks after safepoints",
+          countCardLoads(selfLow.insts) >= 1
+        )
+        val exSelf = assertThrows(
+          classOf[HelixBarrierVerificationException],
+          () =>
+            HelixBarrierVerifier.verify(
+              selfLow,
+              selfOrig.insts,
+              stripSatbCalls(selfLow.insts)
+            )
+        )
+        assertTrue(
+          s"Stripping SATB on store after self-reference must fail V3/V6 (compressed=$compressed), got ${exSelf.rule}",
+          exSelf.rule == "V3" || exSelf.rule == "V6"
+        )
+
+        // 5. RTTI flags for scala.scalanative.unsafe.Ptr (BoxedPtr):
+        // HasConservativeFields + ImmutableRawPtrFields + SingleRawPtrAt0,
+        // with HasInlineRefMap strictly clear.
+        val boxedPtrInfo = optimized.infos
+          .get(nir.Rt.BoxedPtr.name)
+          .collect { case cls: scala.scalanative.linker.Class => cls }
+          .getOrElse(sys.error("Missing BoxedPtr class info"))
+        val ptrFlags = RuntimeTypeInformation.Flags(boxedPtrInfo)
+        assertTrue(
+          "BoxedPtr RTTI must set HasConservativeFields",
+          (ptrFlags & RuntimeTypeInformation.Flags.HasConservativeFields) != 0
+        )
+        assertEquals(
+          "BoxedPtr RTTI must keep HasInlineRefMap clear",
+          0,
+          ptrFlags & RuntimeTypeInformation.Flags.HasInlineRefMap
+        )
+        assertTrue(
+          "BoxedPtr RTTI must set ImmutableRawPtrFields",
+          (ptrFlags & RuntimeTypeInformation.Flags.ImmutableRawPtrFields) != 0
+        )
+        assertTrue(
+          "BoxedPtr RTTI must set SingleRawPtrAt0",
+          (ptrFlags & RuntimeTypeInformation.Flags.SingleRawPtrAt0) != 0
+        )
+      }
+    }
+  }
 }

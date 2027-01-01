@@ -1294,6 +1294,243 @@ private[scalanative] object HelixBarrierVerifier {
         progAnalysis.safepointFreeMethods.contains(callee) ||
         externName(callee).exists(SafepointFreeHelixExterns.contains)
 
+    def isZeroInitDirectAlloc(callee: nir.Global): Boolean = {
+      val extZeroInit = externName(callee).exists { nm =>
+        nm == "scalanative_GC_alloc_small" ||
+        nm == "scalanative_GC_alloc" ||
+        nm == "scalanative_GC_alloc_array" ||
+        nm == "scalanative_GC_alloc_large" ||
+        nm == "scalanative_GC_helix_alloc_raw_ptr_box" ||
+        nm == "scalanative_GC_helix_alloc_immortal" ||
+        nm == "scalanative_GC_helix_alloc_pinned" ||
+        HelixBarriers.isHelixSizeSpecializedSmallAlloc(nm) ||
+        HelixBarriers.isHelixSmallArrayAlloc(nm) ||
+        HelixBarriers.isHelixStrideSpecializedArrayAlloc(nm)
+      }
+      extZeroInit || HeapArrayAllocMethods.contains(callee)
+    }
+
+    def isAllConstElemPath(slotPtr: nir.Val): Boolean = {
+      var cur: nir.Val = slotPtr
+      var sawElem = false
+      var steps = 0
+      var ok = true
+      while (ok && steps < 16) {
+        steps += 1
+        cur match {
+          case nir.Val.Local(id, _) =>
+            defOps.get(id.id) match {
+              case Some(nir.Op.Elem(_, ptr, indexes)) =>
+                if (indexes.isEmpty || !indexes.forall {
+                      case _: nir.Val.Int | _: nir.Val.Long | _: nir.Val.Size => true
+                      case _                                                  => false
+                    }) {
+                  ok = false
+                } else {
+                  sawElem = true
+                  cur = ptr
+                }
+              case Some(nir.Op.Copy(v))                                                                                    => cur = v
+              case Some(nir.Op.Conv(nir.Conv.Bitcast, _, v))                                                               => cur = v
+              case Some(nir.Op.Call(_, nir.Val.Global(c, _), Seq(arg))) if externName(c).exists(PinRefRegExterns.contains) =>
+                cur = arg
+              case _ =>
+                steps = 16
+            }
+          case _ =>
+            steps = 16
+        }
+      }
+      ok && sawElem
+    }
+
+    // Precompute `Ptrtoint` instructions used strictly for inline card-table
+    // indexing / heap-bounds checks or straight-line compressed-ref store
+    // encoding (never stored as raw ints, passed to calls, or returned; encoded
+    // `Int`s feed only `Store`/`AtomicStore`/`AtomicUpdate`/`CmpXchg` `storeVal`
+    // where `killUnescapedVal` kills their `encodedOrigSources` after the write).
+    val nonEscapingBarrierPtrtointIds: Set[Long] = {
+      val useOps = mutable.LongMap.empty[mutable.ArrayBuffer[(Long, nir.Op)]]
+      val usedInTerm = mutable.Set.empty[Long]
+      def recUseVal(v: nir.Val, uid: Long, uop: nir.Op): Unit = v match {
+        case nir.Val.Local(id, _) =>
+          val c = canonId(id.id)
+          val buf = useOps.getOrElseUpdate(c, mutable.ArrayBuffer.empty)
+          buf += ((uid, uop))
+        case _ => ()
+      }
+      def recTermVal(v: nir.Val): Unit = v match {
+        case nir.Val.Local(id, _) => usedInTerm += canonId(id.id)
+        case _                    => ()
+      }
+      def recNext(n: nir.Next): Unit = n match {
+        case nir.Next.Label(_, args) => args.foreach(recTermVal)
+        case nir.Next.Case(v, inner) => recTermVal(v); recNext(inner)
+        case nir.Next.Unwind(e, in)  => recTermVal(e); recNext(in)
+        case nir.Next.None           => ()
+      }
+      reachableBlocks.foreach { blk =>
+        blk.insts.foreach {
+          case nir.Inst.Let(id, op, unwind) =>
+            recNext(unwind)
+            val lid = id.id
+            op match {
+              case nir.Op.Call(_, ptr, args) =>
+                recUseVal(ptr, lid, op)
+                args.foreach(recUseVal(_, lid, op))
+              case nir.Op.Load(_, ptr, _, _, _) =>
+                recUseVal(ptr, lid, op)
+              case nir.Op.Store(_, ptr, v, _, _, _) =>
+                recUseVal(ptr, lid, op)
+                recUseVal(v, lid, op)
+              case nir.Op.Elem(_, ptr, idxs) =>
+                recUseVal(ptr, lid, op)
+                idxs.foreach(recUseVal(_, lid, op))
+              case nir.Op.Bin(_, _, l, r) =>
+                recUseVal(l, lid, op)
+                recUseVal(r, lid, op)
+              case nir.Op.Comp(_, _, l, r) =>
+                recUseVal(l, lid, op)
+                recUseVal(r, lid, op)
+              case nir.Op.Conv(_, _, v) =>
+                recUseVal(v, lid, op)
+              case nir.Op.Copy(v) =>
+                recUseVal(v, lid, op)
+              case nir.Op.Insert(aggr, v, _) =>
+                recUseVal(aggr, lid, op)
+                recUseVal(v, lid, op)
+              case nir.Op.Extract(aggr, _) =>
+                recUseVal(aggr, lid, op)
+              case nir.Op.AtomicLoad(_, ptr, _) =>
+                recUseVal(ptr, lid, op)
+              case nir.Op.AtomicStore(_, ptr, v, _) =>
+                recUseVal(ptr, lid, op)
+                recUseVal(v, lid, op)
+              case nir.Op.AtomicUpdate(_, _, ptr, v, _) =>
+                recUseVal(ptr, lid, op)
+                recUseVal(v, lid, op)
+              case nir.Op.CmpXchg(_, ptr, exp, des, _, _, _) =>
+                recUseVal(ptr, lid, op)
+                recUseVal(exp, lid, op)
+                recUseVal(des, lid, op)
+              case _ => ()
+            }
+          case nir.Inst.Jump(next)     => recNext(next)
+          case nir.Inst.If(cond, t, e) =>
+            recTermVal(cond); recNext(t); recNext(e)
+          case nir.Inst.Switch(v, d, cs) =>
+            recTermVal(v); recNext(d); cs.foreach(recNext)
+          case nir.Inst.Ret(v)           => recTermVal(v)
+          case nir.Inst.Throw(v, unwind) =>
+            recTermVal(v); recNext(unwind)
+          case _ => ()
+        }
+      }
+      def isShiftFeedingCardElem(uid: Long): Boolean = {
+        val c = canonId(uid)
+        !usedInTerm.contains(c) && {
+          val uses = useOps.getOrElse(c, mutable.ArrayBuffer.empty)
+          uses.nonEmpty && uses.forall {
+            case (_, nir.Op.Elem(nir.Type.Byte, basePtr, _)) =>
+              canonValId(basePtr).exists(cardTablePtrIds.contains)
+            case _ => false
+          }
+        }
+      }
+      def isCardRangeSub(uid: Long): Boolean = {
+        val c = canonId(uid)
+        !usedInTerm.contains(c) && {
+          val uses = useOps.getOrElse(c, mutable.ArrayBuffer.empty)
+          uses.nonEmpty && uses.forall {
+            case (u2, nir.Op.Bin(nir.Bin.Lshr, _, _, nir.Val.Size(9) | nir.Val.Long(9) | nir.Val.Int(9))) =>
+              isShiftFeedingCardElem(u2)
+            case (_, nir.Op.Comp(nir.Comp.Ult, _, _, _)) => true
+            case _                                       => false
+          }
+        }
+      }
+      def isCompressedEncodeValFeedingStore(uid: Long, depth: Int): Boolean = {
+        val c = canonId(uid)
+        !usedInTerm.contains(c) && encodedOrigSources.contains(c) && {
+          val uses = useOps.getOrElse(c, mutable.ArrayBuffer.empty)
+          uses.nonEmpty && uses.forall {
+            case (_, nir.Op.Store(nir.Type.Int, _, storeVal, _, _, _)) =>
+              canonValId(storeVal).contains(c)
+            case (_, nir.Op.AtomicStore(nir.Type.Int, _, storeVal, _)) =>
+              canonValId(storeVal).contains(c)
+            case (_, nir.Op.AtomicUpdate(_, nir.Type.Int, _, storeVal, _)) =>
+              canonValId(storeVal).contains(c)
+            case (_, nir.Op.CmpXchg(nir.Type.Int, _, _, des, _, _, _)) =>
+              canonValId(des).contains(c)
+            case (u2, nir.Op.Bin(nir.Bin.And, nir.Type.Int, _, _)) if depth < 2 =>
+              isCompressedEncodeValFeedingStore(u2, depth + 1)
+            case _ => false
+          }
+        }
+      }
+      def isCompressedEncodeShift(uid: Long): Boolean = {
+        val c = canonId(uid)
+        !usedInTerm.contains(c) && {
+          val uses = useOps.getOrElse(c, mutable.ArrayBuffer.empty)
+          uses.nonEmpty && uses.forall {
+            case (u2, nir.Op.Conv(nir.Conv.Trunc, nir.Type.Int, _)) =>
+              isCompressedEncodeValFeedingStore(u2, 0)
+            case _ => false
+          }
+        }
+      }
+      def isCompressedEncodeSub(uid: Long): Boolean = {
+        val c = canonId(uid)
+        !usedInTerm.contains(c) && {
+          val uses = useOps.getOrElse(c, mutable.ArrayBuffer.empty)
+          uses.nonEmpty && uses.forall {
+            case (u2, nir.Op.Bin(nir.Bin.Lshr, _, _, nir.Val.Size(s))) if s.toInt == meta.compressedRefShift =>
+              isCompressedEncodeShift(u2)
+            case (u2, nir.Op.Bin(nir.Bin.Lshr, _, _, nir.Val.Long(s))) if s.toInt == meta.compressedRefShift =>
+              isCompressedEncodeShift(u2)
+            case (u2, nir.Op.Bin(nir.Bin.Lshr, _, _, nir.Val.Int(s))) if s == meta.compressedRefShift =>
+              isCompressedEncodeShift(u2)
+            case (_, nir.Op.Comp(nir.Comp.Uge | nir.Comp.Ult, _, _, _)) => true
+            case _                                                      => false
+          }
+        }
+      }
+      val res = mutable.Set.empty[Long]
+      defOps.foreach {
+        case (lid, nir.Op.Conv(nir.Conv.Ptrtoint, _, _)) =>
+          val c = canonId(lid)
+          if (!usedInTerm.contains(c)) {
+            val uses = useOps.getOrElse(c, mutable.ArrayBuffer.empty)
+            if (uses.nonEmpty && uses.forall {
+                  case (uid, nir.Op.Bin(nir.Bin.Lshr, _, _, nir.Val.Size(9) | nir.Val.Long(9) | nir.Val.Int(9))) =>
+                    isShiftFeedingCardElem(uid)
+                  case (uid, nir.Op.Bin(nir.Bin.Isub, _, _, _)) =>
+                    isCardRangeSub(uid) || (meta.usesCompressedRefs && isCompressedEncodeSub(uid))
+                  case _ => false
+                }) {
+              res += lid
+            }
+          }
+        case _ => ()
+      }
+      res.toSet
+    }
+
+    def killUnescapedVal(
+        cur: mutable.Map[Long, Set[Seq[Long]]],
+        v: nir.Val
+    ): Unit = {
+      if (cur.nonEmpty) {
+        canonValId(v).foreach { cid =>
+          cur.remove(cid)
+          encodedOrigSources.get(cid).foreach { srcs =>
+            srcs.foreach(s => canonValId(s).foreach(cur.remove))
+          }
+        }
+        baseObjIdOfSlot(v).foreach(cur.remove)
+      }
+    }
+
     def loweredAllocFreshness(
         callee: nir.Global,
         args: Seq[nir.Val]
@@ -1635,6 +1872,7 @@ private[scalanative] object HelixBarrierVerifier {
         freshSatbFree: Set[Long],
         freshYoung: Set[Long],
         ctorThisState: Int, // 2=Untouched (all ref fields null), 1=WrittenNoSafepoint, 0=Dead
+        freshUnescaped: Map[Long, Set[Seq[Long]]], // zero-init unescaped allocCid -> written const slot paths
         satbGuarded: Set[(Long, Seq[Long])],
         mustNotMarking: Boolean,
         registeredBoxedPtrs: Set[Long],
@@ -1657,6 +1895,7 @@ private[scalanative] object HelixBarrierVerifier {
       freshSatbFree = Set.empty,
       freshYoung = Set.empty,
       ctorThisState = 0,
+      freshUnescaped = Map.empty,
       satbGuarded = Set.empty,
       mustNotMarking = false,
       registeredBoxedPtrs = Set.empty,
@@ -1786,6 +2025,7 @@ private[scalanative] object HelixBarrierVerifier {
         var fSatb = s0.freshSatbFree
         var fYoung = s0.freshYoung
         var cThisState = s0.ctorThisState
+        var fUnescaped = s0.freshUnescaped
         var lEvacLoads = s0.liveEvacLoads
         var lEvacConds = s0.liveEvacConds
         var lMarkLoads = s0.liveMarkingLoads
@@ -1812,6 +2052,12 @@ private[scalanative] object HelixBarrierVerifier {
           fSatb = fSatb.intersect(si.freshSatbFree)
           fYoung = fYoung.intersect(si.freshYoung)
           if (si.ctorThisState < cThisState) cThisState = si.ctorThisState
+          if (fUnescaped.nonEmpty) {
+            fUnescaped = fUnescaped.flatMap {
+              case (k, wAcc) =>
+                si.freshUnescaped.get(k).map(wi => k -> (wAcc ++ wi))
+            }
+          }
           lEvacLoads = lEvacLoads.intersect(si.liveEvacLoads)
           lEvacConds = lEvacConds.filter { case (k, v) => si.liveEvacConds.get(k).contains(v) }
           lMarkLoads = lMarkLoads.intersect(si.liveMarkingLoads)
@@ -1840,9 +2086,68 @@ private[scalanative] object HelixBarrierVerifier {
         }
 
         if (blk.params.nonEmpty) {
+          // Kill any dominating unescaped ID that is passed as a block param arg
+          // (creating a distinct SSA alias whose escapes wouldn't clear the base).
+          val passedArgs = mutable.Set.empty[Long]
+          visitedNonUnwind.foreach {
+            case (pred, _) =>
+              pred.outEdges.foreach { e =>
+                if (e.to == blk && !e.next.isInstanceOf[nir.Next.Unwind]) {
+                  e.next match {
+                    case nir.Next.Label(_, args) =>
+                      args.foreach { a =>
+                        canonValId(a).foreach { cid =>
+                          passedArgs += cid
+                          encodedOrigSources.get(cid).foreach { srcs =>
+                            srcs.foreach(s => canonValId(s).foreach(passedArgs += _))
+                          }
+                        }
+                        baseObjIdOfSlot(a).foreach(passedArgs += _)
+                      }
+                    case _ => ()
+                  }
+                }
+              }
+          }
+          val preKillUnescaped = fUnescaped
+          if (passedArgs.nonEmpty && fUnescaped.nonEmpty) {
+            fUnescaped = fUnescaped.filterNot { case (k, _) => passedArgs.contains(k) }
+          }
           var pIdx = 0
           while (pIdx < blk.params.size) {
             val paramCid = canonId(blk.params(pIdx).id.id)
+            // Propagate zero-init unescaped state across inline TLAB fast/slow
+            // allocation diamonds: every incoming edge passes an unescaped alloc
+            // local that does NOT dominate `blk` (not in `preKillUnescaped`).
+            var allUnescapedDiamond = visitedNonUnwind.nonEmpty
+            var mergedDiamondPaths = Set.empty[Seq[Long]]
+            var ui = 0
+            while (ui < visitedNonUnwind.size && allUnescapedDiamond) {
+              val (pred, predOut) = visitedNonUnwind(ui)
+              val edgesToBlk = pred.outEdges.filter(e => e.to == blk && !e.next.isInstanceOf[nir.Next.Unwind])
+              if (edgesToBlk.isEmpty) {
+                allUnescapedDiamond = false
+              } else {
+                edgesToBlk.foreach { e =>
+                  e.next match {
+                    case nir.Next.Label(_, args) if pIdx < args.size =>
+                      canonValId(args(pIdx)) match {
+                        case Some(argCid) if !preKillUnescaped.contains(argCid) =>
+                          predOut.freshUnescaped.get(argCid) match {
+                            case Some(paths) => mergedDiamondPaths = mergedDiamondPaths ++ paths
+                            case None        => allUnescapedDiamond = false
+                          }
+                        case _ => allUnescapedDiamond = false
+                      }
+                    case _ => allUnescapedDiamond = false
+                  }
+                }
+              }
+              ui += 1
+            }
+            if (allUnescapedDiamond) {
+              fUnescaped = fUnescaped + (paramCid -> mergedDiamondPaths)
+            }
             val allFreshSatb = visitedNonUnwind.forall {
               case (pred, predOut) =>
                 val edgesToBlk = pred.outEdges.filter(e => e.to == blk && !e.next.isInstanceOf[nir.Next.Unwind])
@@ -1916,6 +2221,7 @@ private[scalanative] object HelixBarrierVerifier {
           freshSatbFree = fSatb,
           freshYoung = fYoung,
           ctorThisState = cThisState,
+          freshUnescaped = fUnescaped,
           satbGuarded = fSatbGuarded,
           mustNotMarking = allNotMarking,
           registeredBoxedPtrs = mergedRegBoxes,
@@ -1940,6 +2246,7 @@ private[scalanative] object HelixBarrierVerifier {
       val curFreshSatb = mutable.Set.empty[Long] ++= inSt.freshSatbFree
       val curFreshYoung = mutable.Set.empty[Long] ++= inSt.freshYoung
       var curCtorThisState = inSt.ctorThisState
+      val curFreshUnescaped = mutable.Map.empty[Long, Set[Seq[Long]]] ++= inSt.freshUnescaped
       val curSatbGuarded = mutable.Set.empty[(Long, Seq[Long])] ++= inSt.satbGuarded
       var curMustNotMarking = inSt.mustNotMarking
       val curRegBoxes = mutable.Set.empty[Long] ++= inSt.registeredBoxedPtrs
@@ -2073,12 +2380,15 @@ private[scalanative] object HelixBarrierVerifier {
                 curSatbGuarded += slotIdentityKey(args.head)
               } else if (extOpt.contains(RegisterRawPtrOwnerExternName) && args.nonEmpty) {
                 canonValId(args.head).foreach(curRegBoxes += _)
+                args.foreach(killUnescapedVal(curFreshUnescaped, _))
                 if (curCtorThisState > 0 && args.exists(isCtorThisOrDerived)) {
                   curCtorThisState = 0
                 }
               } else if (extOpt.exists(RawAtomicStoreOrExchangeExterns.contains) && args.size >= 2) {
                 val slotPtr = args(0)
                 val storeVal = args(1)
+                killUnescapedVal(curFreshUnescaped, slotPtr)
+                killUnescapedVal(curFreshUnescaped, storeVal)
                 if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
                   val sKey = slotIdentityKey(slotPtr)
                   val baseOpt = baseObjIdOfSlot(slotPtr)
@@ -2099,11 +2409,21 @@ private[scalanative] object HelixBarrierVerifier {
                   }
                 }
               } else {
+                if (extOpt.exists(nm => PinRefRegExterns.contains(nm) || nm.startsWith("llvm.prefetch"))) {
+                  ()
+                } else if (extOpt.exists(LoadBarrierExterns.contains)) {
+                  args.headOption.foreach(killUnescapedVal(curFreshUnescaped, _))
+                } else {
+                  args.foreach(killUnescapedVal(curFreshUnescaped, _))
+                }
                 val (allocSatb, allocYoung) = loweredAllocFreshness(callee, args)
                 if (allocSatb) {
                   clearAtSafepoint()
                   curFreshSatb += cid
                   if (allocYoung) curFreshYoung += cid
+                  if (isZeroInitDirectAlloc(callee)) {
+                    curFreshUnescaped(cid) = Set.empty
+                  }
                 } else if (!isLoweredCallSafepointFree(callee)) {
                   val isPrologueSp =
                     extOpt.exists(PrologueSafepointExterns.contains) &&
@@ -2119,15 +2439,21 @@ private[scalanative] object HelixBarrierVerifier {
                 }
               }
 
-            case _: nir.Op.Call =>
+            case nir.Op.Call(_, ptr, args) =>
+              killUnescapedVal(curFreshUnescaped, ptr)
+              args.foreach(killUnescapedVal(curFreshUnescaped, _))
               clearAtSafepoint()
 
             case nir.Op.Conv(nir.Conv.Ptrtoint, _, v) =>
+              if (!nonEscapingBarrierPtrtointIds.contains(lid)) {
+                killUnescapedVal(curFreshUnescaped, v)
+              }
               if (curCtorThisState > 0 && canonValId(v) == ctorFreshThisCidOpt) {
                 curCtorThisState = 0
               }
 
             case nir.Op.Insert(_, v, _) =>
+              killUnescapedVal(curFreshUnescaped, v)
               if (curCtorThisState > 0 && isCtorThisOrDerived(v)) {
                 curCtorThisState = 0
               }
@@ -2139,6 +2465,7 @@ private[scalanative] object HelixBarrierVerifier {
                       memOrder.contains(nir.MemoryOrder.Monotonic) =>
                   curFreshSatb += startCid
                   curFreshYoung += startCid
+                  curFreshUnescaped(startCid) = Set.empty
                 case _ =>
                   if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
                     isCardTableByteStore(storeTy, slotPtr, storeVal, memOrder) match {
@@ -2162,9 +2489,22 @@ private[scalanative] object HelixBarrierVerifier {
                               !isNonHeapOrImmortalStoredVal(storeTy, storeVal, isPtrtointStore)) {
                             curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
                           }
+                          baseOpt.foreach { bId =>
+                            curFreshUnescaped.get(bId).foreach { written =>
+                              if (isAllConstElemPath(slotPtr)) {
+                                curFreshUnescaped(bId) = written + sKey._2
+                              } else {
+                                curFreshUnescaped.remove(bId)
+                              }
+                            }
+                          }
+                        } else if (!isAllConstElemPath(slotPtr) &&
+                            !baseObjIdOfSlot(slotPtr).exists(bId => canonValId(slotPtr).contains(bId))) {
+                          baseObjIdOfSlot(slotPtr).foreach(curFreshUnescaped.remove)
                         }
                     }
                   }
+                  killUnescapedVal(curFreshUnescaped, storeVal)
                   if (curCtorThisState > 0) {
                     if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
                     else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
@@ -2174,6 +2514,8 @@ private[scalanative] object HelixBarrierVerifier {
               }
 
             case nir.Op.AtomicStore(storeTy, slotPtr, storeVal, _) =>
+              killUnescapedVal(curFreshUnescaped, slotPtr)
+              killUnescapedVal(curFreshUnescaped, storeVal)
               if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
                 val (isTracked, isPtrtointStore) =
                   isGcTrackedHeapRefStore(storeTy, slotPtr, storeVal, nir.MemoryAccess.Raw)
@@ -2200,6 +2542,8 @@ private[scalanative] object HelixBarrierVerifier {
               }
 
             case nir.Op.AtomicUpdate(_, storeTy, slotPtr, storeVal, _) =>
+              killUnescapedVal(curFreshUnescaped, slotPtr)
+              killUnescapedVal(curFreshUnescaped, storeVal)
               if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
                 val (isTracked, isPtrtointStore) =
                   isGcTrackedHeapRefStore(storeTy, slotPtr, storeVal, nir.MemoryAccess.Raw)
@@ -2226,6 +2570,8 @@ private[scalanative] object HelixBarrierVerifier {
               }
 
             case nir.Op.CmpXchg(casTy, slotPtr, _, desired, _, _, _) =>
+              killUnescapedVal(curFreshUnescaped, slotPtr)
+              killUnescapedVal(curFreshUnescaped, desired)
               if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
                 val (isTracked, isPtrtointStore) =
                   isGcTrackedHeapRefStore(casTy, slotPtr, desired, nir.MemoryAccess.Raw)
@@ -2256,6 +2602,7 @@ private[scalanative] object HelixBarrierVerifier {
         freshSatbFree = curFreshSatb.toSet,
         freshYoung = curFreshYoung.toSet,
         ctorThisState = curCtorThisState,
+        freshUnescaped = curFreshUnescaped.toMap,
         satbGuarded = curSatbGuarded.toSet,
         mustNotMarking = curMustNotMarking,
         registeredBoxedPtrs = curRegBoxes.toSet,
@@ -3512,6 +3859,7 @@ private[scalanative] object HelixBarrierVerifier {
       val curFreshSatb = mutable.Set.empty[Long] ++= inSt.freshSatbFree
       val curFreshYoung = mutable.Set.empty[Long] ++= inSt.freshYoung
       var curCtorThisState = inSt.ctorThisState
+      val curFreshUnescaped = mutable.Map.empty[Long, Set[Seq[Long]]] ++= inSt.freshUnescaped
       val curSatbGuarded = mutable.Set.empty[(Long, Seq[Long])] ++= inSt.satbGuarded
       var curMustNotMarking = inSt.mustNotMarking
       var curMustNotEvac = inSt.mustNotEvac
@@ -3606,6 +3954,7 @@ private[scalanative] object HelixBarrierVerifier {
                 curSatbGuarded += slotIdentityKey(args.head)
               } else if (extOpt.contains(RegisterRawPtrOwnerExternName) && args.nonEmpty) {
                 canonValId(args.head).foreach(curRegBoxes += _)
+                args.foreach(killUnescapedVal(curFreshUnescaped, _))
                 if (curCtorThisState > 0 && args.exists(isCtorThisOrDerived)) {
                   curCtorThisState = 0
                 }
@@ -3615,6 +3964,8 @@ private[scalanative] object HelixBarrierVerifier {
                 }
                 val slotPtr = args(0)
                 val storeVal = args(1)
+                killUnescapedVal(curFreshUnescaped, slotPtr)
+                killUnescapedVal(curFreshUnescaped, storeVal)
                 checkBoxedPtrRegistered(storeVal, s"atomic store/exchange ${callee.show}")
                 if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
                   val sKey = slotIdentityKey(slotPtr)
@@ -3643,6 +3994,13 @@ private[scalanative] object HelixBarrierVerifier {
                   }
                 }
               } else {
+                if (extOpt.exists(nm => PinRefRegExterns.contains(nm) || nm.startsWith("llvm.prefetch"))) {
+                  ()
+                } else if (extOpt.exists(LoadBarrierExterns.contains)) {
+                  args.headOption.foreach(killUnescapedVal(curFreshUnescaped, _))
+                } else {
+                  args.foreach(killUnescapedVal(curFreshUnescaped, _))
+                }
                 if (!extOpt.exists(SafepointFreeHelixExterns.contains)) {
                   val pIt = callTy.args.iterator
                   args.foreach { arg =>
@@ -3667,6 +4025,9 @@ private[scalanative] object HelixBarrierVerifier {
                   curMustNotEvac = false
                   curFreshSatb += cid
                   if (allocYoung) curFreshYoung += cid
+                  if (isZeroInitDirectAlloc(callee)) {
+                    curFreshUnescaped(cid) = Set.empty
+                  }
                 } else if (!isLoweredCallSafepointFree(callee)) {
                   checkNoPendingCardsBefore(s"safepoint-capable call ${callee.show}")
                   curFreshSatb.clear()
@@ -3691,7 +4052,9 @@ private[scalanative] object HelixBarrierVerifier {
                 }
               }
 
-            case nir.Op.Call(callTy, _, args) =>
+            case nir.Op.Call(callTy, ptr, args) =>
+              killUnescapedVal(curFreshUnescaped, ptr)
+              args.foreach(killUnescapedVal(curFreshUnescaped, _))
               val pIt = callTy.args.iterator
               args.foreach { arg =>
                 val expTy = if (pIt.hasNext) pIt.next() else nir.Type.Vararg
@@ -3718,6 +4081,7 @@ private[scalanative] object HelixBarrierVerifier {
               }
 
             case nir.Op.Insert(_, v, _) =>
+              killUnescapedVal(curFreshUnescaped, v)
               if (isBoxedPtrVal(v)) {
                 checkBoxedPtrRegistered(v, s"aggregate insert %${id.id}")
               }
@@ -3726,6 +4090,9 @@ private[scalanative] object HelixBarrierVerifier {
               }
 
             case nir.Op.Conv(nir.Conv.Ptrtoint, toty, v) =>
+              if (!nonEscapingBarrierPtrtointIds.contains(id.id)) {
+                killUnescapedVal(curFreshUnescaped, v)
+              }
               if (isBoxedPtrVal(v) && !isBoxedPtrType(toty)) {
                 checkBoxedPtrRegistered(v, s"Ptrtoint conversion %${id.id}")
               }
@@ -3740,6 +4107,7 @@ private[scalanative] object HelixBarrierVerifier {
                       memOrder.contains(nir.MemoryOrder.Monotonic) =>
                   curFreshSatb += startCid
                   curFreshYoung += startCid
+                  curFreshUnescaped(startCid) = Set.empty
                 case _ =>
                   if (!isStackVal(slotPtr)) {
                     if (isBoxedPtrVal(storeVal)) {
@@ -3808,11 +4176,16 @@ private[scalanative] object HelixBarrierVerifier {
                           val isFreshSatb = baseOpt.exists(curFreshSatb.contains)
                           val isCtorFreshThis =
                             curCtorThisState > 0 && isCtorFreshThisFieldSlot(slotPtr, access)
+                          val isUnescapedNullSlot = baseOpt.exists { bId =>
+                            curFreshUnescaped.get(bId).exists { written =>
+                              isAllConstElemPath(slotPtr) && !written.contains(sKey._2)
+                            }
+                          }
                           val isFreshYoung = baseOpt.exists(curFreshYoung.contains)
                           val wasEverFreshSatb = baseOpt.exists(everFreshSatbAllocated.contains)
                           val wasEverFreshYoung = baseOpt.exists(everFreshYoungAllocated.contains)
 
-                          if (!isFreshSatb && !isCtorFreshThis && !curMustNotMarking) {
+                          if (!isFreshSatb && !isCtorFreshThis && !isUnescapedNullSlot && !curMustNotMarking) {
                             if (!curSatbGuarded.remove(sKey)) {
                               fail(
                                 defnName,
@@ -3829,9 +4202,22 @@ private[scalanative] object HelixBarrierVerifier {
                               !isNonHeapOrImmortalStoredVal(storeTy, storeVal, isPtrtointStore)) {
                             curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
                           }
+                          baseOpt.foreach { bId =>
+                            curFreshUnescaped.get(bId).foreach { written =>
+                              if (isAllConstElemPath(slotPtr)) {
+                                curFreshUnescaped(bId) = written + sKey._2
+                              } else {
+                                curFreshUnescaped.remove(bId)
+                              }
+                            }
+                          }
+                        } else if (!isAllConstElemPath(slotPtr) &&
+                            !baseObjIdOfSlot(slotPtr).exists(bId => canonValId(slotPtr).contains(bId))) {
+                          baseObjIdOfSlot(slotPtr).foreach(curFreshUnescaped.remove)
                         }
                     }
                   }
+                  killUnescapedVal(curFreshUnescaped, storeVal)
                   if (curCtorThisState > 0) {
                     if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
                     else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
@@ -3841,6 +4227,8 @@ private[scalanative] object HelixBarrierVerifier {
               }
 
             case nir.Op.AtomicStore(storeTy, slotPtr, storeVal, _) =>
+              killUnescapedVal(curFreshUnescaped, slotPtr)
+              killUnescapedVal(curFreshUnescaped, storeVal)
               if (!isStackVal(slotPtr) && isBoxedPtrVal(storeVal)) {
                 checkBoxedPtrRegistered(storeVal, s"atomic heap store %${id.id}")
               }
@@ -3888,6 +4276,8 @@ private[scalanative] object HelixBarrierVerifier {
               }
 
             case nir.Op.AtomicUpdate(_, storeTy, slotPtr, storeVal, _) =>
+              killUnescapedVal(curFreshUnescaped, slotPtr)
+              killUnescapedVal(curFreshUnescaped, storeVal)
               if (!isStackVal(slotPtr) && isBoxedPtrVal(storeVal)) {
                 checkBoxedPtrRegistered(storeVal, s"atomic heap update %${id.id}")
               }
@@ -3927,6 +4317,8 @@ private[scalanative] object HelixBarrierVerifier {
               }
 
             case nir.Op.CmpXchg(casTy, slotPtr, expected, desired, _, _, _) =>
+              killUnescapedVal(curFreshUnescaped, slotPtr)
+              killUnescapedVal(curFreshUnescaped, desired)
               val isPtrOrRefCas = isHelixReferenceType(casTy) || casTy == nir.Type.Ptr
               val isPtrtointCas =
                 isPointerSizedIntType(casTy, is32Bit) &&

@@ -59,6 +59,15 @@ private[scalanative] final class HelixLowering(
   // the Yuasa-SATB pre-write barrier while preserving post-write card marks.
   private var ctorFreshThisId: Option[nir.Local] = None
   private var ctorFreshThisActive: Boolean = false
+  // Non-escaping locally allocated objects (`Op.Classalloc`) and zero-initialized
+  // arrays (`Op.Arrayalloc`, excluding `ArrayValue`) mapped to the set of fields /
+  // constant indices already written along any path. Unwritten slots are guaranteed
+  // `null` even across safepoints (Yuasa SATB of `null` is a no-op; post-write
+  // card marks are still emitted after any safepoint).
+  private val freshUnescapedObjs =
+    mutable.Map.empty[nir.Local, Set[nir.Global.Member]]
+  private val freshUnescapedArrs =
+    mutable.Map.empty[nir.Local, Set[Int]]
   private val safepointFreeLoadedRefs = mutable.Set.empty[nir.Local]
   private val safepointFreeDirectRefPtrs = mutable.Set.empty[nir.Local]
   private val rawPtrLoadSlots = mutable.Map.empty[nir.Local, nir.Val]
@@ -130,9 +139,29 @@ private[scalanative] final class HelixLowering(
     knownMutableFields.clear()
   }
 
+  private def killUnescaped(v: nir.Val): Unit = {
+    if (freshUnescapedObjs.nonEmpty || freshUnescapedArrs.nonEmpty) {
+      canonLocal(v).foreach { id =>
+        freshUnescapedObjs.remove(id)
+        freshUnescapedArrs.remove(id)
+      }
+    }
+  }
+
+  private def killUnescapedNextArgs(next: nir.Next): Unit = next match {
+    case nir.Next.Label(_, args)     => args.foreach(killUnescaped)
+    case nir.Next.Case(_, inner)     => killUnescapedNextArgs(inner)
+    case nir.Next.Unwind(exc, inner) =>
+      killUnescaped(exc)
+      killUnescapedNextArgs(inner)
+    case nir.Next.None => ()
+  }
+
   def resetMethodState(): Unit = {
     ctorFreshThisId = None
     clearSafepointState()
+    freshUnescapedObjs.clear()
+    freshUnescapedArrs.clear()
     methodFieldAddrTaken.clear()
     stackallocAliases.clear()
     mayBeStackallocAliases.clear()
@@ -2200,6 +2229,8 @@ private[scalanative] final class HelixLowering(
       freshYoung = freshYoungObjects.toSet,
       freshSatbFree = freshSatbFreeObjects.toSet,
       ctorFreshThisActive = ctorFreshThisActive,
+      freshUnescapedObjs = freshUnescapedObjs.toMap,
+      freshUnescapedArrs = freshUnescapedArrs.toMap,
       safepointFreeLoadedRefs = safepointFreeLoadedRefs.toSet,
       safepointFreeDirectRefPtrs = safepointFreeDirectRefPtrs.toSet,
       cachedIsEvac = cachedIsEvac,
@@ -2211,6 +2242,24 @@ private[scalanative] final class HelixLowering(
 
   def onBlockExit(block: Block): Unit = {
     if (platform.useHelixGCBarriers && currentBlockReachable) {
+      if (freshUnescapedObjs.nonEmpty || freshUnescapedArrs.nonEmpty) {
+        block.insts.lastOption.foreach {
+          case nir.Inst.Jump(next) =>
+            killUnescapedNextArgs(next)
+          case nir.Inst.If(_, t, e) =>
+            killUnescapedNextArgs(t)
+            killUnescapedNextArgs(e)
+          case nir.Inst.Switch(_, d, cases) =>
+            killUnescapedNextArgs(d)
+            cases.foreach(killUnescapedNextArgs)
+          case nir.Inst.Ret(v) =>
+            killUnescaped(v)
+          case nir.Inst.Throw(v, unwind) =>
+            killUnescaped(v)
+            killUnescapedNextArgs(unwind)
+          case _ => ()
+        }
+      }
       blockOutState(block) = snapshotBlockState()
     }
   }
@@ -2455,11 +2504,15 @@ private[scalanative] final class HelixLowering(
     currentBlockReachable = false
     if (platform.useHelixGCBarriers) {
       clearSafepointState()
+      freshUnescapedObjs.clear()
+      freshUnescapedArrs.clear()
     }
   }
 
   private def restoreStateFromPredecessors(block: Block): Unit = {
     clearSafepointState()
+    freshUnescapedObjs.clear()
+    freshUnescapedArrs.clear()
     if (block.isEntry || block.inEdges.isEmpty) return
     val loopInfo = safepointFreeLoopHeaders.get(block)
     val edges = block.inEdges
@@ -2519,6 +2572,47 @@ private[scalanative] final class HelixLowering(
         i += 1
       }
       ctorFreshThisActive = allCtorFresh
+    }
+
+    // Intersect unescaped fresh objects/arrays across acyclic forward
+    // predecessors (union of written slots so a slot is guaranteed `null` iff
+    // no incoming path wrote it). Never carry across loop backedges.
+    val isLoopHdr =
+      loopInfo.isDefined ||
+        block.inEdges.exists(e => isCycleBackedge(e.from.id, block.id))
+    if (!isLoopHdr) {
+      if (firstState.freshUnescapedObjs.nonEmpty) {
+        firstState.freshUnescapedObjs.foreach {
+          case (id, w0) =>
+            var allHave = true
+            var acc = w0
+            var i = 1
+            while (i < predStates.size && allHave) {
+              predStates(i).freshUnescapedObjs.get(id) match {
+                case Some(wi) => acc = acc ++ wi
+                case None     => allHave = false
+              }
+              i += 1
+            }
+            if (allHave) freshUnescapedObjs(id) = acc
+        }
+      }
+      if (firstState.freshUnescapedArrs.nonEmpty) {
+        firstState.freshUnescapedArrs.foreach {
+          case (id, w0) =>
+            var allHave = true
+            var acc = w0
+            var i = 1
+            while (i < predStates.size && allHave) {
+              predStates(i).freshUnescapedArrs.get(id) match {
+                case Some(wi) => acc = acc ++ wi
+                case None     => allHave = false
+              }
+              i += 1
+            }
+            if (allHave) freshUnescapedArrs(id) = acc
+        }
+      }
     }
 
     // Intersect safepointFreeLoadedRefs across all forward predecessors
@@ -2623,6 +2717,7 @@ private[scalanative] final class HelixLowering(
       case nir.Op.Classalloc(ClassRef(cls), None) =>
         clearSafepointState()
         freshSatbFreeObjects += n
+        freshUnescapedObjs(n) = Set.empty
         if (!HelixLoweringAnalysis.isModuleLoadClassAlloc(cls, currentDefnName) &&
             !programAnalysis.isOffHeapPinnedClass(cls.name)) {
           // Non-TLAB large Classalloc pre-dirties cards in
@@ -2637,6 +2732,9 @@ private[scalanative] final class HelixLowering(
         clearSafepointState()
         if (isFreshArrayAlloc(arrOp)) {
           freshSatbFreeObjects += n
+          if (arrOp.zone.isEmpty && !arrOp.init.isInstanceOf[nir.Val.ArrayValue]) {
+            freshUnescapedArrs(n) = Set.empty
+          }
           // Humongous/direct Arrayalloc pre-dirties cards in
           // `recordAllocationPublish` before returning, so dynamic-length fresh
           // array initializations safely elide post-write card marks.
@@ -2646,6 +2744,7 @@ private[scalanative] final class HelixLowering(
           freshYoungObjects += n
         }
       case nir.Op.Call(ty, nir.Val.Global(callee, _), args) =>
+        args.foreach(killUnescaped)
         val (allocSatb, allocYoung) = allocCallFreshness(callee, args)
         if (allocSatb) {
           clearSafepointState()
@@ -2720,7 +2819,9 @@ private[scalanative] final class HelixLowering(
             safepointFreeDirectRefPtrs += n
           }
         }
-      case nir.Op.Call(ty, _, _) =>
+      case nir.Op.Call(ty, ptr, args) =>
+        killUnescaped(ptr)
+        args.foreach(killUnescaped)
         clearSafepointState()
         if (ty.ret == nir.Type.Ptr) {
           mayBeStackallocAliases += n
@@ -2728,6 +2829,9 @@ private[scalanative] final class HelixLowering(
       case nir.Op.Copy(v) =>
         propagateAlias(n, v)
       case nir.Op.Conv(nir.Conv.Bitcast, dstTy, v) =>
+        if (dstTy == nir.Type.Ptr) {
+          killUnescaped(v)
+        }
         if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
             dstTy == nir.Type.Ptr && canonLocal(v) == ctorFreshThisId) {
           ctorFreshThisActive = false
@@ -2759,9 +2863,18 @@ private[scalanative] final class HelixLowering(
           case None =>
             clearSafepointState()
         }
-      case _: nir.Op.Lambda =>
-        ()
-      case nir.Op.Store(_, _, v, _, _, _) =>
+      case nir.Op.Lambda(_, _, captures) =>
+        captures.foreach(killUnescaped)
+        if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
+            captures.exists(v => canonLocal(v) == ctorFreshThisId)) {
+          ctorFreshThisActive = false
+        }
+      case nir.Op.Dynmethod(obj, _) =>
+        killUnescaped(obj)
+        clearSafepointState()
+      case nir.Op.Store(_, ptr, v, _, _, _) =>
+        killUnescaped(ptr)
+        killUnescaped(v)
         if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
             canonLocal(v) == ctorFreshThisId) {
           ctorFreshThisActive = false
@@ -2769,7 +2882,9 @@ private[scalanative] final class HelixLowering(
         knownFinalFields.clear()
         knownMutableFields.clear()
         rawPtrLoadSlots.clear()
-      case nir.Op.AtomicStore(_, _, v, _) =>
+      case nir.Op.AtomicStore(_, ptr, v, _) =>
+        killUnescaped(ptr)
+        killUnescaped(v)
         if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
             canonLocal(v) == ctorFreshThisId) {
           ctorFreshThisActive = false
@@ -2781,7 +2896,9 @@ private[scalanative] final class HelixLowering(
         knownFinalFields.clear()
         knownMutableFields.clear()
         rawPtrLoadSlots.clear()
-      case nir.Op.CmpXchg(_, _, _, v, _, _, _) =>
+      case nir.Op.CmpXchg(_, ptr, _, v, _, _, _) =>
+        killUnescaped(ptr)
+        killUnescaped(v)
         if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
             canonLocal(v) == ctorFreshThisId) {
           ctorFreshThisActive = false
@@ -2793,6 +2910,8 @@ private[scalanative] final class HelixLowering(
         knownMutableFields.clear()
         rawPtrLoadSlots.clear()
       case nir.Op.AtomicUpdate(_, ty, ptr, v, _) =>
+        killUnescaped(ptr)
+        killUnescaped(v)
         if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
             canonLocal(v) == ctorFreshThisId) {
           ctorFreshThisActive = false
@@ -2809,25 +2928,42 @@ private[scalanative] final class HelixLowering(
             safepointFreeDirectRefPtrs += n
           }
         }
-      case nir.Op.Fieldstore(_, _, _, v) =>
+      case nir.Op.Fieldstore(_, obj, name, v) =>
+        killUnescaped(v)
+        canonLocal(obj).foreach { id =>
+          freshUnescapedObjs.get(id).foreach { written =>
+            freshUnescapedObjs(id) = written + name
+          }
+        }
         if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
             canonLocal(v) == ctorFreshThisId) {
           ctorFreshThisActive = false
         }
         rawPtrLoadSlots.clear()
-      case nir.Op.Arraystore(_, _, _, v) =>
+      case nir.Op.Arraystore(_, arr, idx, v) =>
+        killUnescaped(v)
+        canonLocal(arr).foreach { id =>
+          freshUnescapedArrs.get(id).foreach { written =>
+            idx match {
+              case nir.Val.Int(k) => freshUnescapedArrs(id) = written + k
+              case _              => freshUnescapedArrs.remove(id)
+            }
+          }
+        }
         if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
             canonLocal(v) == ctorFreshThisId) {
           ctorFreshThisActive = false
         }
         rawPtrLoadSlots.clear()
       case nir.Op.Varstore(_, v) =>
+        killUnescaped(v)
         if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
             canonLocal(v) == ctorFreshThisId) {
           ctorFreshThisActive = false
         }
         rawPtrLoadSlots.clear()
       case nir.Op.Field(obj, _) =>
+        killUnescaped(obj)
         if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
             canonLocal(obj) == ctorFreshThisId) {
           ctorFreshThisActive = false
@@ -2840,6 +2976,7 @@ private[scalanative] final class HelixLowering(
           stackallocAliases += n
         if (isMayBeStackallocVal(obj)) mayBeStackallocAliases += n
       case nir.Op.Elem(_, ptr, _) =>
+        killUnescaped(ptr)
         if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
             canonLocal(ptr) == ctorFreshThisId) {
           ctorFreshThisActive = false
@@ -2852,10 +2989,22 @@ private[scalanative] final class HelixLowering(
         if (canonLocal(ptr).exists(stackallocAliases.contains))
           stackallocAliases += n
         if (isMayBeStackallocVal(ptr)) mayBeStackallocAliases += n
+      case nir.Op.Insert(_, v, _) =>
+        killUnescaped(v)
+        clearSafepointState()
+      case nir.Op.Box(_, v) =>
+        killUnescaped(v)
+        clearSafepointState()
+      case nir.Op.Unbox(_, v) =>
+        killUnescaped(v)
+        clearSafepointState()
       case nir.Op.Conv(conv, _, v) if conv != nir.Conv.Bitcast =>
-        if (conv == nir.Conv.Ptrtoint && ctorFreshThisActive &&
-            ctorFreshThisId.isDefined && canonLocal(v) == ctorFreshThisId) {
-          ctorFreshThisActive = false
+        if (conv == nir.Conv.Ptrtoint) {
+          killUnescaped(v)
+          if (ctorFreshThisActive && ctorFreshThisId.isDefined &&
+              canonLocal(v) == ctorFreshThisId) {
+            ctorFreshThisActive = false
+          }
         }
         mayBeStackallocAliases += n
       case nir.Op.Load(ty, _, ordOpt, _, _) =>
@@ -3022,7 +3171,8 @@ private[scalanative] final class HelixLowering(
 
   def fieldStoreHints(
       obj: nir.Val,
-      name: nir.Global.Member
+      name: nir.Global.Member,
+      value: nir.Val = nir.Val.Null
   ): StoreBarrierHints = {
     if (!platform.useHelixGCBarriers) return StoreBarrierHints.Default
     val objCanon = canonLocal(obj)
@@ -3033,10 +3183,20 @@ private[scalanative] final class HelixLowering(
       ctorFreshThisActive &&
         ctorFreshThisId.isDefined &&
         objCanon == ctorFreshThisId
+    val selfStoreMayBranchCompress =
+      meta.usesCompressedRefs &&
+        programAnalysis.hasOffHeapDynamicObjects &&
+        objCanon.isDefined &&
+        canonLocal(value) == objCanon &&
+        !isGuaranteedHeapOnlyField(name) &&
+        !programAnalysis.isGuaranteedHeapOnlyType(value.ty)
+    val isUnescapedNullField =
+      !selfStoreMayBranchCompress &&
+        objCanon.exists(id => freshUnescapedObjs.get(id).exists(written => !written.contains(name)))
     val elideSatb =
       isStackallocObj || elideCardMark ||
         objCanon.exists(freshSatbFreeObjects.contains) ||
-        isCtorFreshThisField
+        isCtorFreshThisField || isUnescapedNullField
     val guaranteedInHeap =
       if (isStackallocObj) false
       else
@@ -3103,12 +3263,31 @@ private[scalanative] final class HelixLowering(
     }
   }
 
-  def arrayStoreHints(arr: nir.Val): StoreBarrierHints = {
+  def arrayStoreHints(
+      arr: nir.Val,
+      idx: nir.Val,
+      value: nir.Val = nir.Val.Null
+  ): StoreBarrierHints = {
     if (!platform.useHelixGCBarriers) return StoreBarrierHints.Default
     val arrCanon = canonLocal(arr)
     val elideCardMark = arrCanon.exists(freshYoungObjects.contains)
+    val selfStoreMayBranchCompress =
+      meta.usesCompressedRefs &&
+        programAnalysis.hasOffHeapDynamicObjects &&
+        arrCanon.isDefined &&
+        canonLocal(value) == arrCanon &&
+        !programAnalysis.isGuaranteedHeapOnlyType(value.ty)
+    val isUnescapedNullElem =
+      if (selfStoreMayBranchCompress) false
+      else
+        idx match {
+          case nir.Val.Int(k) =>
+            arrCanon.exists(id => freshUnescapedArrs.get(id).exists(written => !written.contains(k)))
+          case _ => false
+        }
     val elideSatb =
-      elideCardMark || arrCanon.exists(freshSatbFreeObjects.contains)
+      elideCardMark || arrCanon.exists(freshSatbFreeObjects.contains) ||
+        isUnescapedNullElem
     StoreBarrierHints(
       arrCanon,
       elideSatb,

@@ -1591,7 +1591,7 @@ private[scalanative] object Lower {
       val memoryOrder =
         if (field.attrs.isVolatile) Some(nir.MemoryOrder.SeqCst)
         else heapAccessOrder(ty)
-      val hints = helixLowering.fieldStoreHints(obj, name)
+      val hints = helixLowering.fieldStoreHints(obj, name, value)
       val knownHeapOnly = helixLowering.isGuaranteedHeapOnlyField(name)
       val objVal = genVal(buf, obj)
       val elem = genFieldElemOp(buf, objVal, name)
@@ -3813,7 +3813,7 @@ private[scalanative] object Lower {
         genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
       }
 
-      val hints = helixLowering.arrayStoreHints(arr)
+      val hints = helixLowering.arrayStoreHints(arr, idx, value)
       val arrTy = arrayMemoryLayout(ty)
       val elemPtr = buf.elem(arrTy, arr, checkedElemPath(buf, idx), unwind)
       genStoreOp(
