@@ -198,7 +198,8 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_STW_FINAL_MARK_REGIONS = 21,
     HELIX_TASK_STW_YOUNG_DRAIN = 22,
     HELIX_TASK_STW_OLD_DRAIN_LVB = 23,
-    HELIX_TASK_COUNT = 24
+    HELIX_TASK_STW_PRUNE_PINNED_F2A = 24,
+    HELIX_TASK_COUNT = 25
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags.
@@ -2795,10 +2796,11 @@ static inline bool HelixHeap_ResolveThpMapping(size_t size, size_t alignment,
     *outThpPrefixLen = thpLen;
     return true;
 }
-void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize);
-void HelixHeap_Shutdown(HelixHeap *heap);
+HELIX_COLD void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize,
+                               size_t maxHeapSize);
+HELIX_COLD void HelixHeap_Shutdown(HelixHeap *heap);
 void HelixHeap_FlushDiagnosticsOnExit(void);
-void HelixHeap_AfterForkChild(HelixHeap *heap);
+HELIX_COLD void HelixHeap_AfterForkChild(HelixHeap *heap);
 void HelixHeap_EnsureYoungMetadata(HelixHeap *heap);
 void HelixHeap_EnsureOldMetadata(HelixHeap *heap);
 bool HelixHeap_EnsureGroupRSet(HelixHeap *heap, uint32_t groupIdx);

@@ -617,5 +617,6 @@ void test_post_old_relief_softmax_reanchor_and_fresh_young_grow(void);
 void test_per_age_survivor_retention_guard_and_backoff(void);
 void test_micro_young_stw_fastpath_and_ultra_ephemeral_runway(void);
 void test_uncompacted_pinned_eden_surv_and_immutable_raw_ptr_cache(void);
+void test_promotion_clean_cards_and_parallel_f2a_prune(void);
 
 #endif // HELIX_TEST_COMMON_H

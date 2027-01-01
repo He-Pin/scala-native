@@ -509,13 +509,29 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                                               memory_order_relaxed);
                 }
                 if (!pointerFree) {
-                    // Old object may still reference Young objects: dirty its
-                    // cards.
-                    HelixBarrier_MarkCardsRange(heap, (uintptr_t)copy, size);
+                    bool oldGcActiveNow = atomic_load_explicit(
+                        &heap->oldGcActive, memory_order_acquire);
+                    // Step 2 (`markSlotCardDirectly = true` for OLD objects)
+                    // unconditionally visits every precise slot of `copy`
+                    // (pushed onto `youngWorkQueue` below) before Finish-Young
+                    // STW completes and dirties ONLY cards that actually retain
+                    // a Young/Survivor/YOUNG_EAGER pointer, avoiding a
+                    // multi-million-card post-promotion scan storm on large
+                    // heaps. Keep full-range marking strictly for:
+                    //  - co-running Old GC (`oldDeltaCards` + Old Group RSet),
+                    //  - Weak/Soft/Phantom references (referent skips Step 2),
+                    //  - conservative raw-ptr owners (raw fields skip Step 2).
+                    if (UNLIKELY(oldGcActiveNow ||
+                                 Rtti_ReferenceKind(rtti) != 0 ||
+                                 HelixObject_HasConservativeFields(rtti))) {
+                        HelixBarrier_MarkCardsRange(heap, (uintptr_t)copy,
+                                                    size);
+                    }
                     // Co-running: notify concurrent Old marking about promoted
                     // object.
-                    if (atomic_load_explicit(&heap->oldMarkingActive,
-                                             memory_order_acquire)) {
+                    if (UNLIKELY(oldGcActiveNow &&
+                                 atomic_load_explicit(&heap->oldMarkingActive,
+                                                      memory_order_acquire))) {
                         if (youngCtx != NULL &&
                             youngCtx->oldMarkStack != NULL) {
                             HelixLocalStack_Push(youngCtx->oldMarkStack,
@@ -1776,6 +1792,9 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
         break;
     case HELIX_TASK_STW_OLD_DRAIN_LVB:
         helix_workerOldDrainLvbCopies(heap, workerId, false);
+        break;
+    case HELIX_TASK_STW_PRUNE_PINNED_F2A:
+        helix_workerStwPrunePinnedF2a(heap, workerId);
         break;
     default:
         break;

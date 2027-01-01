@@ -25213,3 +25213,274 @@ void test_uncompacted_pinned_eden_surv_and_immutable_raw_ptr_cache(void) {
     printf("  [Test 159] PASS (UNCOMPACTED_SURV age-1 isolation & immutable "
            "raw-ptr O(1) Young-clean skip cache OK)\n");
 }
+
+static _Atomic(uintptr_t) test160AnchorRoot = 0U;
+static _Atomic(uintptr_t) test160PinnedRoots[20];
+static uintptr_t test160DeadAddrs[20];
+
+static NOINLINE void test160ScrubStack(void) {
+    volatile uintptr_t pad[64];
+    for (size_t i = 0; i < 64U; i++) {
+        pad[i] = 0U;
+    }
+}
+
+static NOINLINE void test160AllocAnchorInOld(void) {
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 4U, sizeof(HelixRef_t));
+    assert(arr != NULL);
+    helixStoreRef(&test160AnchorRoot, arr);
+}
+
+static NOINLINE void test160AttachSlot(size_t idx, uint64_t id) {
+    ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&test160AnchorRoot);
+    assert(arr != NULL);
+    HelixRef_t *slots = (HelixRef_t *)(arr + 1);
+    TestNode *n =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(n != NULL);
+    n->id = id;
+    HelixSlot_Store(&slots[idx], false, (uintptr_t)n, memory_order_release);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&slots[idx],
+                                sizeof(HelixRef_t));
+}
+
+static NOINLINE void test160AttachFreshChild(size_t parentIdx, uint64_t id) {
+    ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&test160AnchorRoot);
+    assert(arr != NULL);
+    HelixRef_t *slots = (HelixRef_t *)(arr + 1);
+    TestNode *p = (TestNode *)HelixSlot_Load(&slots[parentIdx], false,
+                                             memory_order_acquire);
+    assert(p != NULL);
+    TestNode *c =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(c != NULL);
+    c->id = id;
+    helixStoreRef(&p->next, c);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&p->next,
+                                sizeof(p->next));
+}
+
+static NOINLINE void test160PopulatePinnedRegions(size_t count) {
+    // Allocate a ~4 KiB non-leaf `Object[]` filler per step to cross into
+    // distinct non-leaf Eden regions quickly across 256 KiB..2 MiB regions.
+    const size_t padElems = 512U;
+    for (size_t k = 0U; k < count; k++) {
+        TestNode *liveObj = NULL;
+        TestNode *deadObj = NULL;
+        uint32_t liveR = UINT32_MAX;
+        for (size_t attempt = 0U; attempt < 256U; attempt++) {
+            TestNode *tmp = (TestNode *)scalanative_GC_alloc_small(
+                nodeRtti, sizeof(TestNode));
+            assert(tmp != NULL);
+            uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)tmp);
+            bool dup = false;
+            for (size_t prev = 0U; prev < k; prev++) {
+                uintptr_t pAddr = atomic_load_explicit(
+                    &test160PinnedRoots[prev], memory_order_relaxed);
+                if (pAddr != 0U &&
+                    HelixHeap_RegionIndex(&helixHeap, pAddr) == rIdx) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                liveObj = tmp;
+                liveObj->id = 16100ULL + (uint64_t)k;
+                liveR = rIdx;
+                TestNode *d = (TestNode *)scalanative_GC_alloc_small(
+                    nodeRtti, sizeof(TestNode));
+                assert(d != NULL);
+                d->id = 0xDEAD0000ULL + (uint64_t)k;
+                if (HelixHeap_RegionIndex(&helixHeap, (uintptr_t)d) == liveR) {
+                    deadObj = d;
+                }
+                break;
+            }
+            void *padArr = scalanative_GC_alloc_array(objArrayRtti, padElems,
+                                                      sizeof(HelixRef_t));
+            assert(padArr != NULL);
+            (void)padArr;
+        }
+        assert(liveObj != NULL);
+        // Store interior pointer (+4 bytes) into `test160PinnedRoots[k]` so
+        // conservative root scanning pins `liveObj`'s Eden region for exact
+        // Phase F2a tracing (`!conservativeKeep`) without retaining `deadObj`.
+        atomic_store_explicit(&test160PinnedRoots[k], (uintptr_t)liveObj + 4U,
+                              memory_order_release);
+        test160DeadAddrs[k] = (uintptr_t)deadObj;
+    }
+}
+
+void test_promotion_clean_cards_and_parallel_f2a_prune(void) {
+    printf("Test 160: Promotion clean cards (zero card storm) & parallel "
+           "Phase F2a pinned-region bitmap pruning...\n");
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    uint8_t savedThresh = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                               memory_order_relaxed);
+
+    // Anchor array in OLD so its slots are traced precisely by Young GC card
+    // scans without conservatively pinning Young objects.
+    scalanative_GC_add_roots((void *)&test160AnchorRoot,
+                             (void *)(&test160AnchorRoot + 1));
+    test160AllocAnchorInOld();
+    test160ScrubStack();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // Part A1: Promoting a clean Old object (no Young references) must leave
+    // its cardTable entry `HELIX_CARD_CLEAN` (zero post-promotion card storm).
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 1U,
+                          memory_order_release);
+    test160AttachSlot(0U, 16001ULL);
+    test160ScrubStack();
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&test160AnchorRoot);
+    assert(arr != NULL);
+    HelixRef_t *slots = (HelixRef_t *)(arr + 1);
+    TestNode *cleanOld =
+        (TestNode *)HelixSlot_Load(&slots[0], false, memory_order_acquire);
+    assert(cleanOld != NULL && cleanOld->id == 16001ULL);
+    uint32_t cleanR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)cleanOld);
+    assert(atomic_load_explicit(&helixHeap.regions[cleanR].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    size_t cleanCard =
+        HelixHeap_CardIndex(&helixHeap, (uintptr_t)&cleanOld->next);
+    assert(atomic_load_explicit(
+               (_Atomic(uint8_t) *)&helixHeap.cardTable[cleanCard],
+               memory_order_acquire) == HELIX_CARD_CLEAN);
+
+    // Part A2: Promoting a Survivor object that holds a pointer to a fresh
+    // age-0 Eden child must mark its card via Step 2 (`markSlotCardDirectly`),
+    // pass heap verification, and retain the child across the next Young GC.
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 2U,
+                          memory_order_release);
+    test160AttachSlot(1U, 16002ULL);
+    test160ScrubStack();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    arr = (ArrayHeader *)helixLoadRef(&test160AnchorRoot);
+    slots = (HelixRef_t *)(arr + 1);
+    TestNode *parentSurv =
+        (TestNode *)HelixSlot_Load(&slots[1], false, memory_order_acquire);
+    assert(parentSurv != NULL && parentSurv->id == 16002ULL);
+    uint32_t parentSurvR =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)parentSurv);
+    assert(atomic_load_explicit(&helixHeap.regions[parentSurvR].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+
+    test160AttachFreshChild(1U, 16003ULL);
+    test160ScrubStack();
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 2U,
+                          memory_order_release);
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    arr = (ArrayHeader *)helixLoadRef(&test160AnchorRoot);
+    slots = (HelixRef_t *)(arr + 1);
+    TestNode *parentOld =
+        (TestNode *)HelixSlot_Load(&slots[1], false, memory_order_acquire);
+    assert(parentOld != NULL && parentOld->id == 16002ULL);
+    uint32_t parentOldR =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)parentOld);
+    assert(atomic_load_explicit(&helixHeap.regions[parentOldR].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    TestNode *childSurv = (TestNode *)helixLoadRef(&parentOld->next);
+    assert(childSurv != NULL && childSurv->id == 16003ULL);
+    uint32_t childSurvR =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)childSurv);
+    assert(atomic_load_explicit(&helixHeap.regions[childSurvR].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    size_t parentCard =
+        HelixHeap_CardIndex(&helixHeap, (uintptr_t)&parentOld->next);
+    assert(atomic_load_explicit(
+               (_Atomic(uint8_t) *)&helixHeap.cardTable[parentCard],
+               memory_order_acquire) != HELIX_CARD_CLEAN);
+
+    // Young GC #4 must trace `childSurv` through `parentCard` alone.
+    test160ScrubStack();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    arr = (ArrayHeader *)helixLoadRef(&test160AnchorRoot);
+    slots = (HelixRef_t *)(arr + 1);
+    TestNode *parentPost =
+        (TestNode *)HelixSlot_Load(&slots[1], false, memory_order_acquire);
+    assert(parentPost != NULL && parentPost->id == 16002ULL);
+    TestNode *childPost = (TestNode *)helixLoadRef(&parentPost->next);
+    assert(childPost != NULL && childPost->id == 16003ULL);
+
+    helixStoreRef(&test160AnchorRoot, NULL);
+    scalanative_GC_remove_roots((void *)&test160AnchorRoot,
+                                (void *)(&test160AnchorRoot + 1));
+    atomic_store_explicit(&helixHeap.tenuringThreshold, savedThresh,
+                          memory_order_release);
+
+    // Part B: Parallel Finish-Young Phase F2a
+    // (`HELIX_TASK_STW_PRUNE_PINNED_F2A`) across >= 12 pinned non-leaf Young
+    // regions (> 8 chunks on 256 KiB+ regions): preserves all live objects and
+    // exact-prunes dead siblings.
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    const size_t pinCount = 12U;
+    for (size_t k = 0U; k < pinCount; k++) {
+        atomic_store_explicit(&test160PinnedRoots[k], 0U, memory_order_relaxed);
+        test160DeadAddrs[k] = 0U;
+    }
+    scalanative_GC_add_roots((void *)test160PinnedRoots,
+                             (void *)(test160PinnedRoots + pinCount));
+    test160PopulatePinnedRegions(pinCount);
+    // Allocate one extra unpinned Eden region so `csetCount >= 1` and
+    // Finish-Young Phase F2a executes across all `pinCount` pinned regions.
+    for (size_t u = 0U; u < 256U; u++) {
+        void *padArr =
+            scalanative_GC_alloc_array(objArrayRtti, 512U, sizeof(HelixRef_t));
+        assert(padArr != NULL);
+        uint32_t ur = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)padArr);
+        bool inPinned = false;
+        for (size_t k = 0U; k < pinCount; k++) {
+            uintptr_t pAddr = atomic_load_explicit(&test160PinnedRoots[k],
+                                                   memory_order_relaxed);
+            if (pAddr != 0U && HelixHeap_RegionIndex(&helixHeap, pAddr) == ur) {
+                inPinned = true;
+                break;
+            }
+        }
+        if (!inPinned) {
+            break;
+        }
+    }
+    test160ScrubStack();
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    size_t prunedDeadCount = 0U;
+    for (size_t k = 0U; k < pinCount; k++) {
+        uintptr_t p =
+            atomic_load_explicit(&test160PinnedRoots[k], memory_order_acquire);
+        assert(p > 4U);
+        TestNode *live = (TestNode *)(p - 4U);
+        assert(live->id == 16100ULL + (uint64_t)k);
+        uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)live);
+        assert(atomic_load_explicit(&helixHeap.regions[rIdx].bitmapState,
+                                    memory_order_acquire) == HELIX_BM_FULL);
+        assert(HelixBitmap_Test(
+            &helixHeap.allocBitmap,
+            HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)live)));
+        if (test160DeadAddrs[k] != 0U) {
+            if (!HelixBitmap_Test(
+                    &helixHeap.allocBitmap,
+                    HelixHeap_GranuleIndex(&helixHeap, test160DeadAddrs[k]))) {
+                prunedDeadCount++;
+            }
+        }
+    }
+    assert(prunedDeadCount > 0U);
+
+    for (size_t k = 0U; k < pinCount; k++) {
+        atomic_store_explicit(&test160PinnedRoots[k], 0U, memory_order_relaxed);
+    }
+    scalanative_GC_remove_roots((void *)test160PinnedRoots,
+                                (void *)(test160PinnedRoots + pinCount));
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  [Test 160] PASS (Promotion clean cards + Step-2 Old->Young "
+           "marking & parallel Phase F2a pruning OK; prunedDead=%zu/%zu)\n",
+           prunedDeadCount, pinCount);
+}

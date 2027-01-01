@@ -2040,6 +2040,129 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                               /*skipCardScan=*/false, NULL);
 }
 
+// Parallel STW Phase F2a dual-bitmap pruning for exact-traced pinned non-leaf
+// Young regions (`HELIX_TASK_STW_PRUNE_PINNED_F2A`): splits large multi-MiB
+// region bitmaps across the active STW worker pool in 1024-word (8 KiB) slices
+// so 32-128 MiB regions never stall Finish-Young STW on a single thread.
+enum {
+    HELIX_STW_PRUNE_F2A_CHUNK_WORDS = 1024U,
+    HELIX_STW_PRUNE_F2A_PARALLEL_MIN_CHUNKS = 8U,
+    HELIX_STW_PRUNE_F2A_INLINE_CAP = 64U
+};
+
+typedef struct HelixStwPruneF2aItem {
+    size_t wStart;
+    size_t wEnd;
+    size_t chunkStart;
+    size_t chunkEnd;
+    bool conservativeKeep;
+    _Atomic(uint32_t) anyLive;
+} HelixStwPruneF2aItem;
+
+typedef struct HelixStwPruneF2aState {
+    HelixStwPruneF2aItem *items;
+    uint32_t itemCount;
+    size_t totalChunks;
+    bool hasOldLiveBm;
+    _Atomic(size_t) cursor;
+} HelixStwPruneF2aState;
+
+static inline bool helixPrunePinnedF2aWordRange(HelixHeap *heap, size_t wStart,
+                                                size_t wEnd,
+                                                bool conservativeKeep,
+                                                bool hasOldLiveBm) {
+    bool anyLive = false;
+    if (!conservativeKeep) {
+        // `atomic_exchange(csetTable[i], NONE, seq_cst)` did not observe
+        // `LATCHED`, so Dekker + GenMC Kernel #42 prove zero concurrent writers
+        // can touch `youngPinLiveBitmap`, `allocBitmap`, or `liveBitmap` for
+        // region `i` during STW; relaxed stores avoid `O(regionSize / 512)`
+        // locked RMW stalls (`LOCK AND` on x86_64) before the coordinator's
+        // release store to `pr->bitmapState`.
+        for (size_t pw = wStart; pw < wEnd; pw++) {
+            uint64_t liveW = atomic_load_explicit(
+                &heap->youngPinLiveBitmap.words[pw], memory_order_relaxed);
+            if (liveW != 0ULL) {
+                anyLive = true;
+                atomic_store_explicit(&heap->youngPinLiveBitmap.words[pw], 0ULL,
+                                      memory_order_relaxed);
+            }
+            if (atomic_load_explicit(&heap->allocBitmap.words[pw],
+                                     memory_order_relaxed) != liveW) {
+                atomic_store_explicit(&heap->allocBitmap.words[pw], liveW,
+                                      memory_order_relaxed);
+            }
+            if (hasOldLiveBm) {
+                uint64_t oldLiveW = atomic_load_explicit(
+                    &heap->liveBitmap.words[pw], memory_order_relaxed);
+                if ((oldLiveW & ~liveW) != 0ULL) {
+                    atomic_store_explicit(&heap->liveBitmap.words[pw],
+                                          oldLiveW & liveW,
+                                          memory_order_relaxed);
+                }
+            }
+        }
+    } else {
+        for (size_t pw = wStart; pw < wEnd; pw++) {
+            uint64_t liveW = atomic_load_explicit(
+                &heap->youngPinLiveBitmap.words[pw], memory_order_relaxed);
+            if (liveW != 0ULL) {
+                atomic_fetch_and_explicit(&heap->youngPinLiveBitmap.words[pw],
+                                          ~liveW, memory_order_acq_rel);
+            }
+        }
+    }
+    return anyLive;
+}
+
+void helix_workerStwPrunePinnedF2a(HelixHeap *heap, int workerId) {
+    HelixStwPruneF2aState *st = (HelixStwPruneF2aState *)atomic_load_explicit(
+        &heap->stwRescueState, memory_order_acquire);
+    if (st == NULL || st->items == NULL || st->totalChunks == 0U) {
+        return;
+    }
+    uint64_t localChunks = 0ULL;
+    uint64_t localWords = 0ULL;
+    for (;;) {
+        size_t chunkIdx =
+            atomic_fetch_add_explicit(&st->cursor, 1U, memory_order_relaxed);
+        if (chunkIdx >= st->totalChunks) {
+            break;
+        }
+        uint32_t lo = 0U;
+        uint32_t hi = st->itemCount;
+        while (lo + 1U < hi) {
+            uint32_t mid = lo + ((hi - lo) >> 1U);
+            if (st->items[mid].chunkStart <= chunkIdx) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        HelixStwPruneF2aItem *item = &st->items[lo];
+        assert(chunkIdx >= item->chunkStart && chunkIdx < item->chunkEnd);
+        size_t relChunk = chunkIdx - item->chunkStart;
+        size_t cwStart =
+            item->wStart + relChunk * (size_t)HELIX_STW_PRUNE_F2A_CHUNK_WORDS;
+        size_t cwEnd = cwStart + (size_t)HELIX_STW_PRUNE_F2A_CHUNK_WORDS;
+        if (cwEnd > item->wEnd) {
+            cwEnd = item->wEnd;
+        }
+        if (cwStart < cwEnd) {
+            bool anyLive = helixPrunePinnedF2aWordRange(
+                heap, cwStart, cwEnd, item->conservativeKeep, st->hasOldLiveBm);
+            if (anyLive && atomic_load_explicit(&item->anyLive,
+                                                memory_order_relaxed) == 0U) {
+                atomic_store_explicit(&item->anyLive, 1U, memory_order_relaxed);
+            }
+            localWords += (uint64_t)(cwEnd - cwStart);
+        }
+        localChunks++;
+    }
+    HelixHeap_RecordWorkerMetrics(heap, workerId, localChunks,
+                                  localWords * sizeof(uint64_t), 0ULL);
+}
+
 void helix_workerStwYoungDrain(HelixHeap *heap, int workerId) {
     helix_workerYoungEvacImpl(heap, workerId, /*isConcurrent=*/false,
                               /*skipCardScan=*/true, NULL);
@@ -4587,72 +4710,108 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         }
         const bool hasOldLiveBm =
             HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL;
-        for (uint32_t k = 0U; k < nlCount; k++) {
-            uint32_t entry = nlEntries[k];
-            uint32_t i = entry & 0x3FFFFFFFU;
-            bool conservativeKeep = (entry & 0x80000000U) != 0U;
-            HelixRegion *pr = &heap->regions[i];
-            uintptr_t pBase =
-                HelixRegion_Base(heap->heapBase, heap->regionShift, i);
-            uintptr_t pTop =
-                atomic_load_explicit(&pr->top, memory_order_relaxed);
-            size_t gStart = HelixHeap_GranuleIndex(heap, pBase);
-            size_t gTop =
-                (pTop > pBase) ? HelixHeap_GranuleIndex(heap, pTop) : gStart;
-            size_t wStart = gStart >> 6;
-            size_t wEnd = (gTop + 63U) >> 6;
-
-            if (!conservativeKeep) {
-                // `atomic_exchange(csetTable[i], NONE, seq_cst)` above did not
-                // observe `LATCHED`, so Dekker + GenMC Kernel #42 prove zero
-                // concurrent writers can touch `youngPinLiveBitmap`,
-                // `allocBitmap`, or `liveBitmap` for region `i` during STW;
-                // relaxed stores avoid `O(regionSize / 512)` locked RMW stalls
-                // (`LOCK AND` on x86_64) before the release store to
-                // `pr->bitmapState`.
-                bool anyLive = false;
-                for (size_t pw = wStart; pw < wEnd; pw++) {
-                    uint64_t liveW = atomic_load_explicit(
-                        &heap->youngPinLiveBitmap.words[pw],
-                        memory_order_relaxed);
-                    if (liveW != 0ULL) {
-                        anyLive = true;
-                        atomic_store_explicit(
-                            &heap->youngPinLiveBitmap.words[pw], 0ULL,
-                            memory_order_relaxed);
-                    }
-                    if (atomic_load_explicit(&heap->allocBitmap.words[pw],
-                                             memory_order_relaxed) != liveW) {
-                        atomic_store_explicit(&heap->allocBitmap.words[pw],
-                                              liveW, memory_order_relaxed);
-                    }
-                    if (hasOldLiveBm) {
-                        uint64_t oldLiveW = atomic_load_explicit(
-                            &heap->liveBitmap.words[pw], memory_order_relaxed);
-                        if ((oldLiveW & ~liveW) != 0ULL) {
-                            atomic_store_explicit(&heap->liveBitmap.words[pw],
-                                                  oldLiveW & liveW,
-                                                  memory_order_relaxed);
-                        }
-                    }
-                }
-                atomic_store_explicit(&pr->bitmapState, HELIX_BM_FULL,
-                                      memory_order_release);
-                if (anyLive) {
-                    nlEntries[k] |= 0x40000000U;
-                }
-            } else {
-                for (size_t pw = wStart; pw < wEnd; pw++) {
-                    uint64_t liveW = atomic_load_explicit(
-                        &heap->youngPinLiveBitmap.words[pw],
-                        memory_order_relaxed);
-                    if (liveW != 0ULL) {
-                        atomic_fetch_and_explicit(
-                            &heap->youngPinLiveBitmap.words[pw], ~liveW,
-                            memory_order_acq_rel);
+        HelixStwPruneF2aItem inlineItems[HELIX_STW_PRUNE_F2A_INLINE_CAP];
+        HelixStwPruneF2aItem *f2aItems = inlineItems;
+        size_t f2aTotalChunks = 0U;
+        bool useParallelF2a =
+            (nlCount > 0U && atomic_load_explicit(&heap->totalWorkerCount,
+                                                  memory_order_acquire) > 0);
+        if (useParallelF2a && nlCount > HELIX_STW_PRUNE_F2A_INLINE_CAP) {
+            f2aItems = (HelixStwPruneF2aItem *)HelixFootprint_Malloc(
+                HELIX_FOOTPRINT_RUNTIME_BUFFERS,
+                (size_t)nlCount * sizeof(HelixStwPruneF2aItem));
+            if (f2aItems == NULL) {
+                f2aItems = inlineItems;
+                useParallelF2a = false;
+            }
+        }
+        if (useParallelF2a) {
+            for (uint32_t k = 0U; k < nlCount; k++) {
+                uint32_t entry = nlEntries[k];
+                uint32_t i = entry & 0x3FFFFFFFU;
+                bool conservativeKeep = (entry & 0x80000000U) != 0U;
+                HelixRegion *pr = &heap->regions[i];
+                uintptr_t pBase =
+                    HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+                uintptr_t pTop =
+                    atomic_load_explicit(&pr->top, memory_order_relaxed);
+                size_t gStart = HelixHeap_GranuleIndex(heap, pBase);
+                size_t gTop = (pTop > pBase)
+                                  ? HelixHeap_GranuleIndex(heap, pTop)
+                                  : gStart;
+                size_t wStart = gStart >> 6;
+                size_t wEnd = (gTop + 63U) >> 6;
+                size_t words = (wEnd > wStart) ? (wEnd - wStart) : 0U;
+                size_t chunks = (words + HELIX_STW_PRUNE_F2A_CHUNK_WORDS - 1U) /
+                                HELIX_STW_PRUNE_F2A_CHUNK_WORDS;
+                f2aItems[k].wStart = wStart;
+                f2aItems[k].wEnd = wEnd;
+                f2aItems[k].chunkStart = f2aTotalChunks;
+                f2aItems[k].chunkEnd = f2aTotalChunks + chunks;
+                f2aItems[k].conservativeKeep = conservativeKeep;
+                atomic_init(&f2aItems[k].anyLive, 0U);
+                f2aTotalChunks += chunks;
+            }
+            if (f2aTotalChunks < HELIX_STW_PRUNE_F2A_PARALLEL_MIN_CHUNKS) {
+                useParallelF2a = false;
+            }
+        }
+        if (useParallelF2a) {
+            HelixStwPruneF2aState pst;
+            pst.items = f2aItems;
+            pst.itemCount = nlCount;
+            pst.totalChunks = f2aTotalChunks;
+            pst.hasOldLiveBm = hasOldLiveBm;
+            atomic_init(&pst.cursor, 0U);
+            size_t workUnits = (f2aTotalChunks + 1U) >> 1U;
+            atomic_store_explicit(&heap->stwRescueState, (void *)&pst,
+                                  memory_order_release);
+            HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_PRUNE_PINNED_F2A,
+                                         workUnits, workUnits >= 4U);
+            atomic_store_explicit(&heap->stwRescueState, NULL,
+                                  memory_order_release);
+            for (uint32_t k = 0U; k < nlCount; k++) {
+                if (!f2aItems[k].conservativeKeep) {
+                    uint32_t i = nlEntries[k] & 0x3FFFFFFFU;
+                    HelixRegion *pr = &heap->regions[i];
+                    atomic_store_explicit(&pr->bitmapState, HELIX_BM_FULL,
+                                          memory_order_release);
+                    if (atomic_load_explicit(&f2aItems[k].anyLive,
+                                             memory_order_relaxed) != 0U) {
+                        nlEntries[k] |= 0x40000000U;
                     }
                 }
             }
+        } else {
+            for (uint32_t k = 0U; k < nlCount; k++) {
+                uint32_t entry = nlEntries[k];
+                uint32_t i = entry & 0x3FFFFFFFU;
+                bool conservativeKeep = (entry & 0x80000000U) != 0U;
+                HelixRegion *pr = &heap->regions[i];
+                uintptr_t pBase =
+                    HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+                uintptr_t pTop =
+                    atomic_load_explicit(&pr->top, memory_order_relaxed);
+                size_t gStart = HelixHeap_GranuleIndex(heap, pBase);
+                size_t gTop = (pTop > pBase)
+                                  ? HelixHeap_GranuleIndex(heap, pTop)
+                                  : gStart;
+                size_t wStart = gStart >> 6;
+                size_t wEnd = (gTop + 63U) >> 6;
+                bool anyLive = helixPrunePinnedF2aWordRange(
+                    heap, wStart, wEnd, conservativeKeep, hasOldLiveBm);
+                if (!conservativeKeep) {
+                    atomic_store_explicit(&pr->bitmapState, HELIX_BM_FULL,
+                                          memory_order_release);
+                    if (anyLive) {
+                        nlEntries[k] |= 0x40000000U;
+                    }
+                }
+            }
+        }
+        if (f2aItems != inlineItems) {
+            HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, f2aItems,
+                                (size_t)nlCount * sizeof(HelixStwPruneF2aItem));
         }
     }
 

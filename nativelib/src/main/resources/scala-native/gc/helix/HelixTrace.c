@@ -525,7 +525,8 @@ static void helixPerfettoCollectTid(uint64_t *tids, size_t *count, size_t maxN,
     tids[(*count)++] = tid;
 }
 
-static bool helixPerfettoDumpLockedEx(const char *path, uint64_t maxWaitMs) {
+static HELIX_COLD bool helixPerfettoDumpLockedEx(const char *path,
+                                                 uint64_t maxWaitMs) {
     HelixPerfettoEvent *ring =
         atomic_load_explicit(&g_perfettoRing, memory_order_acquire);
     uint32_t cap = atomic_load_explicit(&g_perfettoCap, memory_order_acquire);

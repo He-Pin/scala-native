@@ -1227,9 +1227,10 @@ static bool verifyMediumPoolLocked(const HelixHeap *heap,
     return true;
 }
 
-bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
-                            uint8_t csetTag, uint8_t pinDomainMask,
-                            bool abortOnFail, const char **outReason) {
+HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
+                                       uint8_t csetTag, uint8_t pinDomainMask,
+                                       bool abortOnFail,
+                                       const char **outReason) {
     if (outReason != NULL) {
         *outReason = NULL;
     }
@@ -4398,9 +4399,10 @@ explainScanAsanFakeFrames(ExplainRetentionCtx *ectx, uint32_t threadIdx,
 }
 #endif
 
-static size_t helixExplainRetentionSTW(HelixHeap *heap, uintptr_t queryLo,
-                                       size_t querySize, const char *phaseLabel,
-                                       char *outBuf, size_t outBufSize) {
+static HELIX_COLD
+    size_t helixExplainRetentionSTW(HelixHeap *heap, uintptr_t queryLo,
+                                    size_t querySize, const char *phaseLabel,
+                                    char *outBuf, size_t outBufSize) {
     if (outBuf != NULL && outBufSize > 0U) {
         outBuf[0] = '\0';
     }

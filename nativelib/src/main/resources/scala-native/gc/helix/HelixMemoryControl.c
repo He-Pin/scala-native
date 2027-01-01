@@ -1746,7 +1746,7 @@ static void mcCopyBoundedStr(char *dst, size_t dstCap, const char *src) {
 // (`outDir`) and leaf readable usage directory (`outLeafDir`, used when limits
 // are initially "max" so future in-place tightening is picked up). Zero heap
 // allocations.
-static bool mcProbeLinuxCgroupMemAtRootsEx(
+static HELIX_COLD bool mcProbeLinuxCgroupMemAtRootsEx(
     const char *v2Root, const char *v2Rel, const char *v1MemRoot,
     const char *v1Rel, uint64_t *outLimitBytes, char *outDir, size_t outDirCap,
     bool *outIsV2, char *outLeafDir, size_t outLeafDirCap, bool *outLeafIsV2) {
@@ -2128,7 +2128,7 @@ static void mcInstallCpuV1FdsLocked(HelixMemoryController *mc, int newQFd,
 // when currently unlimited `"max"` / `-1`), preserves `cpu.stat` continuity via
 // inode comparison, and never permanently locks out future 2s re-probes when no
 // cgroup CPU files exist yet. Caller must hold `mc->cpuOversubBusy`.
-uint32_t HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
+HELIX_COLD uint32_t HelixMemoryControl_ProbeLinuxCgroupCpuAtRoots(
     HelixMemoryController *mc, const char *v2Root, const char *v2Rel,
     const char *const *v1CpuRoots, size_t v1CpuRootCount, const char *v1Rel,
     int affinityProcs, bool *outHasBandwidthCap) {

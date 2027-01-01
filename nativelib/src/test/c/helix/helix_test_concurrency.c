@@ -3526,9 +3526,11 @@ NOINLINE void test_pointer_free_leaf_bypass(void) {
     assert(helixHeap.cardTable[HelixHeap_CardIndex(
                &helixHeap, (uintptr_t)leafValCopy)] == 0);
 
-    // 3. Young promotion of TestNode (managed refs) and TestRawPtrHolder
-    // (section-2 raw Ptr): BOTH must enqueue onto youngWorkQueue and dirty
-    // cardTable.
+    // 3. Young promotion of TestRawPtrHolder (section-2 raw Ptr) and TestNode
+    // (pure managed refs): BOTH must enqueue onto youngWorkQueue. The raw-ptr
+    // holder conservatively dirties cardTable immediately, while the pure
+    // managed-ref TestNode defers precise card dirtying to Step 2 so clean
+    // promotions incur zero post-promotion card-scan storm.
     Object *rawCopy = HelixCollector_EvacuateObject(
         &helixHeap, (Object *)rawHolder, NULL, NULL);
     assert(rawCopy != (Object *)rawHolder);
@@ -3542,7 +3544,7 @@ NOINLINE void test_pointer_free_leaf_bypass(void) {
     assert(nodeCopy != (Object *)refNode);
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
     assert(helixHeap.cardTable[HelixHeap_CardIndex(&helixHeap,
-                                                   (uintptr_t)nodeCopy)] == 1);
+                                                   (uintptr_t)nodeCopy)] == 0);
 
     // 4. Old Phase 4 LVB copy: byte[1024] and pure-value `emptyObjRtti` must
     // skip oldLvbCopyQueue, while TestRawPtrHolder and TestNode must enqueue.

@@ -1129,6 +1129,8 @@ HELIX_INTERNAL void helix_scrubPinnedCSetRegionsSTW(HelixHeap *heap,
                                                     const uint32_t *regionIds,
                                                     uint32_t regionCount);
 HELIX_INTERNAL void helix_workerStwScrubPinned(HelixHeap *heap, int workerId);
+HELIX_INTERNAL void helix_workerStwPrunePinnedF2a(HelixHeap *heap,
+                                                  int workerId);
 
 // Conservative stack/range/TLS root primitives (HelixRoots.c).
 HELIX_INTERNAL NO_SANITIZE void
