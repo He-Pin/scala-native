@@ -547,8 +547,7 @@ void HelixMutatorThreads_AfterForkChild(void) {
         self->specialBufCount = savedSpecCount;
         atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #if defined(HELIX_WM_SUPPORTED)
-        // Another thread may have been setting traps on this stack.
-        HelixWm_DisarmAll(self);
+        HelixWm_AfterForkChild(self);
 #endif
 #ifdef HELIX_WAKEUP_CONDVAR
         self->wakeupPending = false;
@@ -688,6 +687,9 @@ static void HelixMutatorThread_Dispose(MutatorThread *self) {
     }
 #endif
     HelixFootprint_SubThreadStackBytes(self->stackReservedBytes);
+#if defined(HELIX_WM_SUPPORTED)
+    HelixWm_Destroy(self);
+#endif
     HelixFootprint_AlignedFree(HELIX_FOOTPRINT_MUTATOR_NODES, self,
                                sizeof(MutatorThread));
 }
@@ -1139,10 +1141,7 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
                           memory_order_relaxed);
     atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #if defined(HELIX_WM_SUPPORTED)
-    self->wmTrapCount = 0;
-    self->wmDroppedCount = 0;
-    self->wmRawCount = 0;
-    HelixWm_Forget(self);
+    HelixWm_Init(self);
 #endif
     atomic_store_explicit(&self->isWaiting, false, memory_order_relaxed);
     atomic_store_explicit(&self->inHost, false, memory_order_relaxed);
@@ -1394,6 +1393,9 @@ void HelixMutatorThread_Delete(MutatorThread *self) {
     HelixMutatorThread_RetireLeafTlab(self);
     HelixBarrier_FlushMutatorSatb(&helixHeap, self);
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, self);
+#if defined(HELIX_WM_SUPPORTED)
+    HelixWm_Forget(self); // no frame is left
+#endif
     HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     HelixMutatorThread_RemoveFromList(self);
     if (currentMutatorThread == self) {

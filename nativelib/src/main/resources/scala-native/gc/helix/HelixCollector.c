@@ -3,6 +3,7 @@
 
 #include "HelixCollectorInternal.h"
 #include "HelixVerify.h"
+#include "HelixStackWatermark.h"
 
 // Per-worker thread-local PLABs for GC worker evacuation (per-age Young
 // Survivor PLABs prevent age-0 <-> age-1+ eviction ping-pong).
@@ -1305,6 +1306,9 @@ static void forkChildHealSlotVisitor(HelixHeap *heap, void *slot, bool isWide,
 
 void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                                           bool hadAnyCSet) {
+#if defined(HELIX_WM_SUPPORTED)
+    HelixWm_RecoverAfterForkChild(heap);
+#endif
     if (!hadActiveGc && !hadAnyCSet)
         return;
     uint32_t committed = HelixHeap_CommittedRegions(heap);

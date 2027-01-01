@@ -1,6 +1,7 @@
 #ifndef HELIX_STACK_WATERMARK_H
 #define HELIX_STACK_WATERMARK_H
 
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -18,113 +19,107 @@ bool HelixPreciseRootList_Append(HelixPreciseRootList *list,
 
 #if defined(HELIX_WM_SUPPORTED)
 
-// Return barriers, opt-in with GC_HELIX_STACK_WATERMARK=1 (2 arms them on
-// shallow stacks as well, for tests).
+// Concurrent stack scanning, opt-in with GC_HELIX_STACK_WATERMARK=1 (2 does it
+// for shallow stacks as well, for tests).
 //
-// A young collection looks for references to young objects. The deep part of a
-// stack rarely holds any, and it cannot get one before a frame of it runs
-// again. So a scan replaces some return addresses with that of a handler: as
-// long as a trap is in place, no frame from the one it returns to on has run,
-// and the next scan stops there if those frames held nothing young. The words
-// whose address such a frame has passed on are the exception: a callee can
-// write to them, so every scan reads them again.
+// A young pause scans only the frames at the top of a deep stack. The return
+// address into the first of the others is replaced by that of a handler, the
+// trap. As long as the trap is in place none of those frames has run, so they
+// can be read and written outside pauses:
+// - Before the pause they are surveyed. Nearly all of their references need
+//   nothing in the pause. The others are remembered as specials: the pause has
+//   to read them, as it keeps the object there where it is.
+// - After the pause they are healed: each reference to an object that the
+//   collection moves gets the new address. Workers do it, or the thread itself
+//   when it returns to such a frame. The collection can't finish before.
+// When the trap is taken, the handler heals the next frames and puts a trap
+// below them.
 //
-// Whoever else reads return addresses has to disarm the traps first: throwing
+// Whoever else reads return addresses has to take the trap off first: throwing
 // an exception, taking a stack trace and switching stacks do. Host code that
 // throws an exception of its own through managed frames, or leaves them with
 // longjmp, cannot be helped, which is why this is not the default.
+//
+// The lock of a thread's state is taken in pauses too, since a thread in
+// foreign code goes on running. Its holder must not wait for a pause.
 
-typedef struct HelixWmScan {
-    bool active;       // a scan that looks for young objects only
-    bool skipped;      // the walk reached skipSp
-    uint32_t frames;   // walked so far
-    uint32_t nextTrap; // the frame, counted from the top, to trap next
-    uintptr_t skipSp;  // the walk can stop at the frame that starts here
-    uint32_t skipHeight;
-    uintptr_t cleanSp; // the first frame after the last one with young objects
-    uint32_t cleanIndex;
-    uint32_t planned;
-    HelixWatermarkTrap plan[HELIX_WM_MAX_TRAPS]; // height: from the top yet
-    // The first rawKept are in the frames that the walk can skip, the others in
-    // the frames since the last one with young objects
-    uint32_t rawKept;
-    uint32_t rawCount;
-    void **rawWords[HELIX_WM_MAX_RAW_WORDS];
-} HelixWmScan;
+typedef struct HelixWmGuard {
+    bool blocked;
+    sigset_t saved;
+} HelixWmGuard;
 
 bool HelixWm_IsEnabled(void);
-void HelixWm_BumpFullCycleGen(void);
 
-// Drops what is known about the frames.
+void HelixWm_Init(HelixMutatorThread *thread);
+// The stack is gone.
 void HelixWm_Forget(HelixMutatorThread *thread);
-// Puts all return addresses back.
-void HelixWm_DisarmAll(HelixMutatorThread *thread);
+void HelixWm_Destroy(HelixMutatorThread *thread);
 
-// Puts the return address at `retSlot` back if the shallowest trap is there.
-void HelixWm_RestoreAt(HelixMutatorThread *thread, uintptr_t retSlot);
+void HelixWm_Lock(HelixMutatorThread *thread, HelixWmGuard *guard);
+void HelixWm_Unlock(HelixMutatorThread *thread, const HelixWmGuard *guard);
 
-// Whether a region holds objects that a young collection can take back, pinned
-// or not.
-static inline bool HelixWm_RegionIsYoung(HelixHeap *heap, uint32_t index) {
-    const HelixRegion *const region = &heap->regions[index];
-    const HelixRegionState state = (HelixRegionState)atomic_load_explicit(
-        &region->state, memory_order_relaxed);
-    return state == HELIX_REGION_YOUNG ||
-           state == HELIX_REGION_YOUNG_SURVIVOR ||
-           HelixRegion_HasFlagRelaxed(region, HELIX_REGION_FLAG_YOUNG_EAGER);
+// For the holder of the lock.
+
+static inline bool HelixWm_IsArmed(HelixMutatorThread *thread) {
+    return atomic_load_explicit(&thread->wmArmed, memory_order_relaxed);
 }
-
-// Around the walk of a stopped thread, whose stack begins at `stackTop`.
-// `spanEnd` is where the walk ended.
-void HelixWm_BeginScan(HelixMutatorThread *thread, uintptr_t stackTop,
-                       bool youngScan, HelixWmScan *scan);
-void HelixWm_EndScan(HelixMutatorThread *thread, HelixWmScan *scan,
-                     uintptr_t spanEnd);
-
-// A callee can write to `word` of the frame being walked. If there is no room
-// to remember it, the frame counts as dirty.
-static inline bool HelixWm_NoteRawWord(HelixWmScan *scan, void **word) {
-    if (scan->rawCount == HELIX_WM_MAX_RAW_WORDS) {
-        return false;
-    }
-    scan->rawWords[scan->rawCount++] = word;
-    return true;
+// The return address at `slot`, also if the trap is there.
+NO_SANITIZE
+static inline uintptr_t HelixWm_ReturnWord(HelixMutatorThread *thread,
+                                           uintptr_t slot) {
+    return HelixWm_IsArmed(thread) && slot == thread->wmTrap.at.retSlot
+               ? thread->wmTrap.origRetAddr
+               : *(const uintptr_t *)slot;
 }
+// Forgets a trap whose frames went away without a return, for a stopped thread
+// whose stack begins at `stackTop`.
+void HelixWm_Validate(HelixMutatorThread *thread, uintptr_t stackTop);
+// Sets the trap some frames below the one at `from`, if there are as many.
+bool HelixWm_ArmBelow(HelixMutatorThread *thread, HelixFramePlace from,
+                      uintptr_t limit);
+// Leaves the frames from the trap on to HelixWm_HealPending.
+void HelixWm_Defer(HelixMutatorThread *thread);
+// Heals what the last young pause left, if anything.
+void HelixWm_HealAll(HelixHeap *heap, HelixMutatorThread *thread);
 
-// The frame at `sp` was walked. It is dirty if the next scan has to look at it
-// again even if it has not run.
-static inline void HelixWm_NoteFrame(HelixWmScan *scan, uintptr_t sp,
-                                     bool dirty) {
-    if (dirty) {
-        scan->cleanSp = 0;
-        scan->rawCount = scan->rawKept;
-    } else if (scan->cleanSp == 0) {
-        scan->cleanSp = sp;
-        scan->cleanIndex = scan->frames;
-    }
-    scan->frames++;
-}
+// For a young collection, in this order.
 
-// The walk goes on to the managed caller at `sp`, to which the return address
-// in `retSlot` leads. Without the bit that selects the instruction set.
-static inline void HelixWm_NoteCaller(HelixWmScan *scan, uintptr_t *retSlot,
-                                      uintptr_t retAddr, uintptr_t sp) {
-    const uintptr_t stored = *retSlot;
-#if defined(__arm__)
-    const bool plain = (stored & ~(uintptr_t)1u) == retAddr;
-#else
-    // Not one with a signature: it would fail the check of the return
-    const bool plain = stored == retAddr;
+// Reads the frames below all traps, or only below those set since the last
+// call. Not in a pause.
+void HelixWm_SurveyAll(HelixHeap *heap, bool again);
+// In the pause: whether there are stacks with so many new frames that it is
+// worth to end the pause, survey these and stop again. Sets the traps for it.
+bool HelixRoots_ArmDeepStacksSTW(HelixHeap *heap);
+bool HelixWm_AnyPending(void);
+// At the end of the pause, or rather as soon as it is known what moves.
+void HelixWm_StartHealingSTW(bool anyMoves);
+// Heals frames with the copy buffers of the worker, until only other threads
+// have any left in work.
+void HelixWm_HealPending(HelixHeap *heap);
+
+// The thread that forks keeps its frames consistent.
+void HelixWm_BeforeFork(void);
+void HelixWm_AfterForkParent(void);
+void HelixWm_AfterForkChild(HelixMutatorThread *self);
+// Before the objects that were moved lose their forwarding addresses.
+void HelixWm_RecoverAfterForkChild(HelixHeap *heap);
+
+// How much stack makes it worth to set a trap, and how much of all stacks to
+// stop twice.
+#if defined(GC_ASSERTIONS)
+// 0 off, 1 deep stacks, 2 every stack. Returns the old one.
+int HelixWm_SetModeForTest(int mode);
+// Keeps all but the threads themselves from updating deferred frames.
+void HelixWm_HoldHealingForTest(bool hold);
+uint64_t HelixWm_DeferredForTest(void);
 #endif
-    if (scan->frames != scan->nextTrap || !plain ||
-        (scan->skipSp != 0 && sp >= scan->skipSp) ||
-        scan->planned == HELIX_WM_MAX_TRAPS) {
-        return;
-    }
-    scan->plan[scan->planned++] =
-        (HelixWatermarkTrap){retSlot, stored, sp, scan->frames};
-    scan->nextTrap *= 4U;
-}
+uintptr_t HelixWm_MinStackBytes(void);
+uintptr_t HelixWm_MinTotalBytes(void);
+
+// The tag of a special: the word is a box with a raw pointer. What the box
+// points into stays where it is, but not the box itself. Without the tag the
+// word can point anywhere into an object, which stays where it is.
+#define HELIX_WM_SPECIAL_BOX ((uintptr_t)1)
 
 #endif // defined(HELIX_WM_SUPPORTED)
 #endif // defined(SCALANATIVE_HELIX_STATEPOINT)

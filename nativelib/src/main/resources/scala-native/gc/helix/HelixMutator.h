@@ -90,6 +90,15 @@ typedef struct HelixSatbBuffer {
 #endif
 #endif
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+// Where a managed frame is, while it waits for a call to return.
+typedef struct HelixFramePlace {
+    uintptr_t retSlot; // the word with the return address into the frame
+    uintptr_t sp;      // the stack pointer at the call
+    uintptr_t fp;      // the frame pointer, or 0 if nothing told it
+} HelixFramePlace;
+#endif
+
 // Not on Windows, which unwinds by the return addresses that the traps replace.
 #if defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(_WIN32) &&               \
     (defined(__x86_64__) || defined(__i386__) ||                               \
@@ -97,14 +106,12 @@ typedef struct HelixSatbBuffer {
      (defined(HELIX_MANAGED_ANCHOR_ARM) && __ARM_ARCH >= 6 &&                  \
       (!defined(__thumb__) || defined(__thumb2__))))
 #define HELIX_WM_SUPPORTED 1
-#define HELIX_WM_MAX_TRAPS 16
-#define HELIX_WM_DROPPED_TRAPS (2 * HELIX_WM_MAX_TRAPS)
-#define HELIX_WM_MAX_RAW_WORDS 16
+#define HELIX_WM_DROPPED_TRAPS 32
+
+// A return address replaced by that of a handler (HelixStackWatermark.h).
 typedef struct HelixWatermarkTrap {
-    uintptr_t *retSlot;
-    uintptr_t origRetAddr;
-    uintptr_t frameSp; // stack pointer in the frame it returns to
-    uint32_t height;   // frames from that one to the end of the walk
+    HelixFramePlace at;    // the frame that the return goes to
+    uintptr_t origRetAddr; // as it was on the stack
 } HelixWatermarkTrap;
 #endif
 
@@ -206,21 +213,26 @@ typedef struct HelixMutatorThread {
     HelixSatbBuffer satb;
 
 #if defined(HELIX_WM_SUPPORTED)
-    // Return barriers (HelixStackWatermark.h). At the last scan the frames from
-    // wmCleanSp to wmSpanEnd held nothing young. The last trap is the
-    // shallowest.
-    uintptr_t wmCleanSp;
-    uintptr_t wmSpanEnd;
-    uint64_t wmCleanGen;
-    uint32_t wmCleanHeight;
-    uint32_t wmTrapCount;
-    HelixWatermarkTrap wmTraps[HELIX_WM_MAX_TRAPS];
+    // The part of the stack that pauses don't scan, see HelixStackWatermark.h.
+    // wmLock guards all of it.
+    atomic_uint wmLock;
+    atomic_bool wmArmed;   // wmTrap is on the stack
+    atomic_bool wmPending; // the frames from wmHealAt on hold stale references
+    bool wmSurveying;      // the frames from wmSurveyAt on are still to be read
+    bool wmSurveyed;       // all frames from the trap to wmSpanEnd have been
+    struct HelixMutatorThread *wmPendingPrev;
+    struct HelixMutatorThread *wmPendingNext;
+    HelixWatermarkTrap wmTrap;
+    HelixFramePlace wmSurveyAt;
+    HelixFramePlace wmHealAt;
+    uintptr_t wmLimit;   // where the stack ends
+    uintptr_t wmSpanEnd; // where the managed frames end, once surveyed
+    uintptr_t *wmSpecials;
+    uint32_t wmSpecialCount;
+    uint32_t wmSpecialCapacity;
     // The last traps taken off the stack, for a return that was on its way
     uint32_t wmDroppedCount;
     HelixWatermarkTrap wmDropped[HELIX_WM_DROPPED_TRAPS];
-    // Words in those frames that a callee can write to
-    uint32_t wmRawCount;
-    void **wmRawWords[HELIX_WM_MAX_RAW_WORDS];
 #endif
 
 #ifdef _WIN32

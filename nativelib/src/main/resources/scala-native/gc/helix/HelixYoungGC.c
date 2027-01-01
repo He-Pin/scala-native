@@ -4,6 +4,7 @@
 #include "HelixCollectorInternal.h"
 #include "HelixAssist.h"
 #include "HelixVerify.h"
+#include "HelixStackWatermark.h"
 
 bool HelixCollector_MarkYoungPinnedObject(HelixHeap *heap, Object *obj,
                                           uint32_t rIdx,
@@ -1039,6 +1040,12 @@ static void helix_workerYoungEvacImpl(HelixHeap *heap, int workerId,
         !atomic_load_explicit(&heap->clearSoftReferences, memory_order_acquire);
     size_t localDirtyCardsScanned = 0U;
     uint64_t localStallSpins = 0ULL;
+
+#if defined(HELIX_WM_SUPPORTED)
+    if (isConcurrent) {
+        HelixWm_HealPending(heap);
+    }
+#endif
 
     // Step 0: Resolve Init-Young STW conservative root words targeting
     // exact-traced non-leaf `HELIX_CSET_YOUNG_PINNED` regions in parallel
@@ -3272,11 +3279,29 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     HelixRoots_PrepareStackMap(callerIsMutator);
 #endif
+#if defined(HELIX_WM_SUPPORTED)
+    const bool concurrentStacks = HelixWm_IsEnabled();
+    if (concurrentStacks) {
+        const bool switched = helix_enterUnmanagedForGcWork(callerIsMutator);
+        HelixWm_SurveyAll(heap, /*again=*/true);
+        helix_leaveUnmanagedForGcWork(switched);
+    }
+#endif
 
     // -------------------------------------------------------------------------
     // Short STW Init-Young
     // -------------------------------------------------------------------------
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
+#if defined(HELIX_WM_SUPPORTED)
+    if (concurrentStacks && HelixRoots_ArmDeepStacksSTW(heap)) {
+        // Two short pauses instead of one that reads deep stacks
+        HelixSynchronizer_Release(callerIsMutator);
+        const bool switched = helix_enterUnmanagedForGcWork(callerIsMutator);
+        HelixWm_SurveyAll(heap, /*again=*/false);
+        helix_leaveUnmanagedForGcWork(switched);
+        HelixSynchronizer_AcquireBlocking(callerIsMutator);
+    }
+#endif
     // Atomic STW recheck with all mutators paused: closes any TOCTOU window
     // where a mutator gap hit flipped `recycledGapMisses` 4 -> 0 (or a Full
     // STW completed) before STW acquisition.
@@ -4042,6 +4067,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
         HelixPreciseRootList_Destroy(&preciseYoungRoots);
 #endif
+#if defined(HELIX_WM_SUPPORTED)
+        HelixWm_StartHealingSTW(/*anyMoves=*/false);
+#endif
         // Nothing eligible to evacuate in Young: clear every O(1) full-scan
         // flag recorded above before releasing STW. If a pinned non-leaf Young
         // region was already tenured in-place to `HELIX_REGION_OLD` above, it
@@ -4236,6 +4264,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                           memory_order_release);
     HelixWorkQueue_Clear(&heap->youngWorkQueue);
     HelixArraySliceQueue_Clear(&heap->youngEvacArraySliceQueue);
+#if defined(HELIX_WM_SUPPORTED)
+    HelixWm_StartHealingSTW(/*anyMoves=*/true);
+#endif
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     HelixRoots_RelocatePreciseRootSlotsSTW(heap, &preciseYoungRoots, false);
     HelixPreciseRootList_Destroy(&preciseYoungRoots);
@@ -4296,6 +4327,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 lastCopiedMicro <= ((uint64_t)128U << 10) && !pinRootOvMicro &&
                 pinRootCntMicro <= 256U &&
                 snapshotCards <= ((size_t)1024U << 10);
+#if defined(HELIX_WM_SUPPORTED)
+            tryMicroStw = tryMicroStw && !HelixWm_AnyPending();
+#endif
             if (tryMicroStw) {
                 heap->youngCardLimit = snapshotCards;
                 heap->youngEvacWorkUnits = csetCount + pinnedYoungCount;
@@ -4428,6 +4462,17 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                      pinnedYoungCount, stwPreEvacRan,
                                      stwPreScannedCards);
         HelixAssist_CloseYoung(heap);
+#if defined(HELIX_WM_SUPPORTED)
+        // A thread that is healing its own stack can hold on to it for longer
+        while (HelixWm_AnyPending()) {
+            helix_workerYoungEvacImpl(heap, HELIX_WORKER_ID_FALLBACK,
+                                      /*isConcurrent=*/true,
+                                      /*skipCardScan=*/true, NULL);
+            if (HelixWm_AnyPending()) {
+                Helix_MicroYield();
+            }
+        }
+#endif
         // Drain any residual chunks re-queued by concurrent mutator assist /
         // LVB array handoffs OUTSIDE STW after `youngAssistOpen` closes so
         // Finish-Young STW only sees sub-50us Window-B stragglers.

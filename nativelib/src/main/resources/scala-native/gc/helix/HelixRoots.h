@@ -148,6 +148,10 @@ void HelixRoots_RecordRelocateStats(size_t slots, size_t forwarded,
 #endif
 
 #if defined(HELIX_WM_SUPPORTED)
+// The frames of managed code, once HelixRoots_PrepareStackMap was called, and
+// how far the code is from the addresses there. NULL if there are none.
+const struct HelixStackMap *HelixRoots_StackMap(uintptr_t *slide);
+
 // Disarm any active return-barrier traps on the calling mutator thread so
 // DWARF/C++ exception unwinding always sees real return addresses.
 void HelixRoots_DisarmWatermarkForCurrentThread(void);

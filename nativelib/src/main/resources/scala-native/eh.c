@@ -980,6 +980,9 @@ scalanative_leave_managed_and_throw(scalanative_thread_scope_t scope,
     scalanative_helix_on_stack_switch();
 #endif
     scalanative_leave_managed(scope);
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    scalanative_helix_on_stack_switch(); // leaving can wait for a pause
+#endif
     _Unwind_Reason_Code code =
         _Unwind_RaiseException(&wrapper->unwindException);
 #if defined(__SCALANATIVE_DELIMCC_MULTISHOT)

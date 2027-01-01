@@ -28,13 +28,6 @@
 // registers that its caller can keep one in, and its own references, to its
 // frame (HelixNativeEntry.h in the plugin).
 
-// Where a frame is, while it waits for a call to return.
-typedef struct HelixFramePlace {
-    uintptr_t retSlot; // the word with the return address into the frame
-    uintptr_t sp;      // the stack pointer at the call
-    uintptr_t fp;      // the frame pointer, or 0 if nothing told it
-} HelixFramePlace;
-
 typedef struct HelixFrame {
     const HelixStackMapEntry *record; // of the call
     uintptr_t ret;                    // without a signature or mode bit
@@ -61,19 +54,20 @@ static inline bool HelixFrame_HasRecordAt(uintptr_t fp, uintptr_t sp,
 }
 #endif
 
-// Reads the frame at `at`, on a stack that ends at `limit`. The code of the
-// program is `slide` away from the addresses in `map`. Returns false if this is
-// not a managed frame or nobody knows its size.
+// Reads the frame at `at`, on a stack that ends at `limit`, into which the
+// return address `retWord` leads. The code of the program is `slide` away from
+// the addresses in `map`. Returns false if this is not a managed frame or
+// nobody knows its size.
 NO_SANITIZE
-static inline bool HelixFrame_Open(HelixFrame *frame, const HelixStackMap *map,
-                                   uintptr_t slide, HelixFramePlace at,
-                                   uintptr_t limit) {
+static inline bool HelixFrame_OpenWith(HelixFrame *frame,
+                                       const HelixStackMap *map,
+                                       uintptr_t slide, HelixFramePlace at,
+                                       uintptr_t retWord, uintptr_t limit) {
     if (!HelixFrame_IsSlotInRange(at.retSlot, 0, limit) ||
         at.sp <= at.retSlot || at.sp > limit) {
         return false;
     }
-    const uintptr_t ret =
-        HelixStackMap_StripReturnAddr(*(const uintptr_t *)at.retSlot);
+    const uintptr_t ret = HelixStackMap_StripReturnAddr(retWord);
     if (ret < slide + map->minReturnAddr || ret > slide + map->maxReturnAddr) {
         return false;
     }
@@ -99,6 +93,16 @@ static inline bool HelixFrame_Open(HelixFrame *frame, const HelixStackMap *map,
     }
     return true;
 #endif
+}
+
+// The same with the return address that is on the stack.
+NO_SANITIZE
+static inline bool HelixFrame_Open(HelixFrame *frame, const HelixStackMap *map,
+                                   uintptr_t slide, HelixFramePlace at,
+                                   uintptr_t limit) {
+    return HelixFrame_IsSlotInRange(at.retSlot, 0, limit) &&
+           HelixFrame_OpenWith(frame, map, slide, at,
+                               *(const uintptr_t *)at.retSlot, limit);
 }
 
 // The place of the caller.

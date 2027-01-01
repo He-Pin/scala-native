@@ -1278,203 +1278,6 @@ static void vtSuspendedScanRange(void *rawCtx, void *low, void *high) {
 
 extern void scalanative_helix_on_stack_switch(void);
 
-#if defined(HELIX_WM_SUPPORTED)
-#if defined(__clang__)
-#define WM_FRAME __attribute__((noinline, optnone))
-#else
-#define WM_FRAME __attribute__((noinline, optimize("O0")))
-#endif
-#define WM_CALLS 300
-
-// The stack pointer that the caller of this function has after the return
-#if defined(__clang__) && (defined(__aarch64__) || defined(__arm__))
-#define WM_CALLER_SP ((uintptr_t)__builtin_sponentry())
-#else
-#define WM_CALLER_SP ((uintptr_t)__builtin_dwarf_cfa())
-#endif
-
-typedef struct WmInts {
-    long a, b;
-} WmInts;
-typedef struct WmFloats {
-    double a, b;
-} WmFloats;
-
-// Where each running call keeps its return address, and the stack pointer its
-// caller has after the return. The outermost call comes first.
-static uintptr_t *wmRetSlots[WM_CALLS];
-static uintptr_t wmCallerSps[WM_CALLS];
-static int wmTopCall;
-static int wmDirtyCall;
-
-uintptr_t helix_return_barrier_handler(uintptr_t frameSp);
-
-static void wmTestEnter(uintptr_t *record, uintptr_t cfa) {
-    wmTopCall++;
-#if defined(__i386__) || defined(__arm__)
-    (void)record; // compilers disagree on where it points on ARM
-    wmRetSlots[wmTopCall] = (uintptr_t *)cfa - 1;
-#else
-    wmRetSlots[wmTopCall] = record + 1;
-#endif
-    wmCallerSps[wmTopCall] = cfa;
-}
-
-// Calls with a word that others can write to
-static bool wmHasRawWord(int call) { return call == 5 || call % 50 == 0; }
-
-// Walks the calls as a collection walks frames. Returns how many it looked at.
-static int wmTestScan(uintptr_t top) {
-    MutatorThread *self = currentMutatorThread;
-    HelixWmScan scan;
-    HelixWm_BeginScan(self, top, true, &scan);
-    uintptr_t sp = top;
-    int walked = 0;
-    for (int call = wmTopCall;; call--) {
-        const bool fits =
-            !wmHasRawWord(call) ||
-            HelixWm_NoteRawWord(&scan, (void **)wmRetSlots[call]);
-        assert(fits);
-        HelixWm_NoteFrame(&scan, sp, call == wmDirtyCall);
-        walked++;
-        sp = wmCallerSps[call];
-        if (call == 0) {
-            break;
-        }
-        if (scan.skipSp == sp) {
-            scan.skipped = true;
-            uint32_t kept = 0;
-            for (int skipped = call - 1; skipped >= 0; skipped--) {
-                if (wmHasRawWord(skipped)) {
-                    bool found = false;
-                    for (uint32_t i = 0; i < scan.rawKept; i++) {
-                        found |=
-                            scan.rawWords[i] == (void **)wmRetSlots[skipped];
-                    }
-                    assert(found);
-                    kept++;
-                }
-            }
-            assert(kept == scan.rawKept);
-            break;
-        }
-        HelixWm_NoteCaller(&scan, wmRetSlots[call],
-                           HelixStackMap_StripReturnAddr(*wmRetSlots[call]),
-                           sp);
-    }
-    HelixWm_EndScan(self, &scan, wmCallerSps[0]);
-    return walked;
-}
-
-static void wmTestAt(int depth) {
-    MutatorThread *self = currentMutatorThread;
-    uintptr_t top = (uintptr_t)__builtin_frame_address(0);
-    if (depth == 0) {
-        assert(wmTestScan(top) == WM_CALLS);
-        assert(self->wmTrapCount == 4); // 2, 8, 32 and 128 frames down
-        // The dirty frame is the tenth, so the walk goes just past it.
-        assert(wmTestScan(top) == 10);
-        assert(self->wmTrapCount == 4);
-    } else if (depth == 20) {
-        assert(self->wmTrapCount == 2);
-        const uintptr_t trapped = self->wmTraps[1].frameSp;
-        const int walked = wmTestScan(top);
-        assert(walked < 32 && wmCallerSps[wmTopCall - walked + 1] == trapped);
-        // A full collection moves objects that the skipped frames refer to.
-        HelixWm_BumpFullCycleGen();
-        assert(wmTestScan(top) == WM_CALLS - 20);
-        assert(self->wmTrapCount == 4);
-    } else if (depth == 30) {
-        scalanative_helix_on_stack_switch();
-        assert(self->wmTrapCount == 0);
-        // As if that had happened after the return took the trap
-        const HelixWatermarkTrap *lost =
-            &self->wmDropped[(self->wmDroppedCount - 1) %
-                             HELIX_WM_DROPPED_TRAPS];
-        const uintptr_t returnAddress = *lost->retSlot;
-        assert(returnAddress == lost->origRetAddr);
-        *lost->retSlot = 0; // a signal frame can lie over it
-        assert(helix_return_barrier_handler(lost->frameSp) == returnAddress);
-#if defined(__i386__)
-        // From a function that returned in memory
-        assert(helix_return_barrier_handler(lost->frameSp + 4) ==
-               returnAddress);
-#endif
-        *lost->retSlot = returnAddress;
-        assert(wmTestScan(top) == WM_CALLS - 30);
-        assert(self->wmTrapCount == 4);
-    } else if (depth == WM_CALLS - 100) {
-        // Too few frames for traps, unless they are armed on every stack
-        const char *mode = getenv("GC_HELIX_STACK_WATERMARK");
-        assert(wmTestScan(top) == 100);
-        assert(self->wmTrapCount == 0 || (mode != NULL && mode[0] == '2'));
-    }
-}
-
-static WM_FRAME bool wmReturnAddressesAreSigned(void) {
-#if defined(__aarch64__)
-    const uintptr_t *record = (uintptr_t *)__builtin_frame_address(0);
-    return HelixStackMap_StripReturnAddr(record[1]) != record[1];
-#else
-    return false;
-#endif
-}
-
-static WmFloats wmTestFloats(int depth);
-
-static WM_FRAME WmInts wmTestInts(int depth) {
-    wmTestEnter((uintptr_t *)__builtin_frame_address(0),
-                WM_CALLER_SP);
-    WmFloats r = {0, 0};
-    if (depth > 0) {
-        r = wmTestFloats(depth - 1);
-    }
-    wmTestAt(depth);
-    wmTopCall--;
-    return (WmInts){(long)r.a + depth, (long)r.b + 1};
-}
-
-static WM_FRAME WmFloats wmTestFloats(int depth) {
-    wmTestEnter((uintptr_t *)__builtin_frame_address(0),
-                WM_CALLER_SP);
-    WmInts r = {0, 0};
-    if (depth > 0) {
-        r = wmTestInts(depth - 1);
-    }
-    wmTestAt(depth);
-    wmTopCall--;
-    return (WmFloats){(double)(r.a + depth), (double)(r.b + 1)};
-}
-#endif
-
-NOINLINE void test_stack_watermark_skips_unchanged_frames(void) {
-    printf("[Regression] Return barriers skip frames that did not run... ");
-#if defined(HELIX_WM_SUPPORTED)
-    assert(currentMutatorThread != NULL);
-    if (wmReturnAddressesAreSigned()) {
-        printf("skipped, no traps where return addresses are signed\n");
-        return;
-    }
-    HelixWmScan scan;
-    memset(&scan, 0, sizeof(scan));
-    scan.rawKept = scan.rawCount = 1;
-    for (int i = 1; i < HELIX_WM_MAX_RAW_WORDS; i++) {
-        assert(HelixWm_NoteRawWord(&scan, (void **)scan.rawWords));
-    }
-    assert(!HelixWm_NoteRawWord(&scan, (void **)scan.rawWords));
-    HelixWm_NoteFrame(&scan, 8, true); // walked again next time anyway
-    assert(scan.rawCount == 1);
-
-    wmTopCall = -1;
-    wmDirtyCall = WM_CALLS - 10;
-    WmInts r = wmTestInts(WM_CALLS - 1);
-    assert(wmTopCall == -1);
-    assert(r.a == (long)WM_CALLS * (WM_CALLS - 1) / 2 && r.b == WM_CALLS);
-    assert(currentMutatorThread->wmTrapCount == 0);
-#endif
-    printf("OK\n");
-}
-
 NOINLINE void test_vt_stack_roots_swap(void) {
     printf("[Regression] VT stackRootFrames swap/scan... ");
     MutatorThread *self = currentMutatorThread;
@@ -2547,8 +2350,312 @@ NOINLINE void test_managed_frames_walked(void) {
     }
     printf("PASS\n");
 }
+#if defined(HELIX_WM_SUPPORTED) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+#if defined(__clang__)
+#define WM_FRAME __attribute__((noinline, optnone))
+#else
+#define WM_FRAME __attribute__((noinline, optimize("O0")))
+#endif
+#define WM_CALLS 1200 // frames are small on 32-bit targets
+#define WM_LEARN_CALLS 4
+
+typedef struct WmInts {
+    long a, b;
+} WmInts;
+typedef struct WmFloats {
+    double a, b;
+} WmFloats;
+
+// Two functions call each other, from one place each, and a third function from
+// another. A frame has the same layout every time.
+typedef struct WmSite {
+    uintptr_t ret;
+    uintptr_t frameSize; // up to the stack pointer of the caller
+    uintptr_t slots;     // from the stack pointer at the call
+} WmSite;
+static WmSite wmSites[4];
+static struct {
+    uintptr_t cfa;
+    void *volatile *slots;
+} wmFrames[WM_CALLS];
+static int wmTopCall;
+static int wmCalls;
+static int wmMoved;
+static atomic_int wmCollectorState; // 1 running, 2 done
+static pthread_t wmCollector;
+
+void helix_return_barrier(void);
+uintptr_t helix_return_barrier_handler(uintptr_t frameSp);
+
+static void wmLearnSite(int call, int kind, uintptr_t ret, uintptr_t sp) {
+    const WmSite site = {HelixStackMap_StripReturnAddr(ret),
+                         wmFrames[call].cfa - sp,
+                         (uintptr_t)wmFrames[call].slots - sp};
+    WmSite *const known = &wmSites[(call & 1) * 2 + kind];
+    if (wmCalls == WM_LEARN_CALLS) {
+        *known = site;
+    } else if (ret != (uintptr_t)&helix_return_barrier) {
+        assert(memcmp(known, &site, sizeof(site)) == 0);
+    }
+}
+
+static size_t wmWriteMap(uint8_t *buf) {
+    WmSite sites[4];
+    memcpy(sites, wmSites, sizeof(sites));
+    for (int i = 0; i < 4; i++) {
+        for (int k = i + 1; k < 4; k++) {
+            if (sites[k].ret < sites[i].ret) {
+                const WmSite site = sites[i];
+                sites[i] = sites[k];
+                sites[k] = site;
+            }
+        }
+    }
+#if defined(__aarch64__)
+    const uint16_t sp = 31;
+    const uintptr_t returnWord = 0;
+#elif defined(__arm__)
+    const uint16_t sp = 13;
+    const uintptr_t returnWord = sizeof(void *);
+#elif defined(__i386__)
+    const uint16_t sp = 4;
+    const uintptr_t returnWord = sizeof(void *);
+#else
+    const uint16_t sp = 7;
+    const uintptr_t returnWord = sizeof(void *);
+#endif
+    size_t off = 0;
+    smWriteU32(buf, &off, 3);
+    smWriteU32(buf, &off, 4);
+    smWriteU32(buf, &off, 0);
+    smWriteU32(buf, &off, 4);
+    for (int i = 0; i < 4; i++) {
+        smWriteU64(buf, &off, sites[i].ret - 4);
+        smWriteU64(buf, &off, sites[i].frameSize - returnWord);
+        smWriteU64(buf, &off, 1);
+    }
+    for (int i = 0; i < 4; i++) {
+        const uint16_t word = (uint16_t)sizeof(void *);
+        const int32_t at = (int32_t)sites[i].slots;
+        smWriteU64(buf, &off, (uint64_t)i);
+        smWriteU32(buf, &off, 4);
+        smWriteU16(buf, &off, 0);
+        smWriteU16(buf, &off, 7);
+        for (int k = 0; k < 3; k++) {
+            smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 4, 0, 0);
+        }
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, word, sp, at);
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, word, sp, at);
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, word, sp, at + word);
+        smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, word, sp, at + 2 * word);
+        while ((off & 7u) != 0) {
+            buf[off++] = 0;
+        }
+        smWriteU32(buf, &off, 0);
+        smWriteU32(buf, &off, 0);
+    }
+    return off;
+}
+
+// Counts the references of this frame that changed since it began.
+static NOINLINE void wmCheck(int call, uintptr_t *before) {
+    void *volatile *const slots = wmFrames[call].slots;
+    const uint64_t id = 7u * (uint64_t)call;
+    char *const base = (char *)slots[1];
+    verifyNode((TestNode *)slots[0], id);
+    assert(slots[2] == base + 40);
+    for (int k = 32; k < 96; k++) {
+        assert(base[k] == (char)(id + 1));
+    }
+    wmMoved +=
+        ((uintptr_t)slots[0] != ~before[0]) + ((uintptr_t)base != ~before[1]);
+}
+
+static void *wmCollectorMain(void *arg) {
+    (void)arg;
+    HelixCollector_CollectYoung(&helixHeap, false);
+    atomic_store(&wmCollectorState, 2);
+    return NULL;
+}
+
+// Returns in the middle of a collection that has left the frames below the trap
+// to this thread.
+static void wmBeginCollection(MutatorThread *self) {
+    HelixWm_HoldHealingForTest(true);
+    for (int tries = 0; !atomic_load(&self->wmPending); tries++) {
+        // One that finds another collection at work does nothing.
+        assert(tries < 100);
+        walkedGarbage(64000);
+        atomic_store(&wmCollectorState, 1);
+        assert(pthread_create(&wmCollector, NULL, wmCollectorMain, NULL) == 0);
+        while (!atomic_load(&self->wmPending) &&
+               atomic_load(&wmCollectorState) == 1) {
+            scalanative_GC_yield();
+        }
+        if (!atomic_load(&self->wmPending)) {
+            pthread_join(wmCollector, NULL);
+        }
+    }
+}
+
+static void wmEndCollection(void) {
+    HelixWm_HoldHealingForTest(false);
+    while (atomic_load(&wmCollectorState) != 2) {
+        scalanative_GC_yield();
+    }
+    pthread_join(wmCollector, NULL);
+}
+
+NO_SANITIZE NOINLINE static void wmAt(int depth) {
+    MutatorThread *const self = currentMutatorThread;
+    HELIX_MANAGED_ENTRY(self);
+    wmLearnSite(wmTopCall, 1, *(uintptr_t *)HELIX_MANAGED_RET_SLOT(),
+                HELIX_MANAGED_CALLER_SP());
+    if (wmCalls == WM_LEARN_CALLS) {
+        return;
+    }
+    if (depth == 0) {
+        // The first one arms the trap, in a pause of its own.
+        uint64_t deferred = HelixWm_DeferredForTest();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        assert(HelixWm_IsArmed(self));
+        assert(HelixWm_DeferredForTest() > deferred);
+        deferred = HelixWm_DeferredForTest();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        assert(HelixWm_DeferredForTest() > deferred);
+        walkedGarbage(512000);
+    } else if (depth == 50) {
+        // The returns below heal what they return to.
+        wmBeginCollection(self);
+    } else if (depth == 250) {
+        assert(atomic_load(&self->wmPending));
+        wmEndCollection();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    } else if (depth == 300) {
+        wmBeginCollection(self);
+        // As for an exception that passes the trap
+        scalanative_helix_on_stack_switch();
+        assert(!HelixWm_IsArmed(self) && !atomic_load(&self->wmPending));
+        // As if that had happened after the return took the trap
+        const HelixWatermarkTrap *lost =
+            &self->wmDropped[(self->wmDroppedCount - 1) %
+                             HELIX_WM_DROPPED_TRAPS];
+        uintptr_t *const word = (uintptr_t *)lost->at.retSlot;
+        const uintptr_t returnAddress = *word;
+        assert(returnAddress == lost->origRetAddr);
+        *word = 0; // a signal frame can lie over it
+        assert(helix_return_barrier_handler(lost->at.sp) == returnAddress);
+#if defined(__i386__)
+        // From a function that returned in memory
+        assert(helix_return_barrier_handler(lost->at.sp + 4) == returnAddress);
+#endif
+        *word = returnAddress;
+        wmEndCollection();
+    }
+}
+
+static void wmEnter(int call, uintptr_t cfa, void *volatile *slots,
+                    uintptr_t *before, uintptr_t ret) {
+    if (call > 0) {
+        wmLearnSite(call - 1, 0, ret, cfa);
+    }
+    wmTopCall = call;
+    wmFrames[call].cfa = cfa;
+    wmFrames[call].slots = slots;
+    if (call % 32 == 0) {
+        walkedGarbage((size_t)1 << helixHeap.regionShift);
+    }
+    walkedFill(slots, 7u * (uint64_t)call, before);
+}
+
+static void wmLeave(int call, uintptr_t *before) {
+    wmCheck(call, before);
+    wmTopCall = call - 1;
+}
+
+static WmFloats wmTestFloats(int depth);
+
+NO_SANITIZE static WM_FRAME WmInts wmTestInts(int depth) {
+    void *volatile slots[3];
+    uintptr_t before[2];
+    const int call = wmCalls - 1 - depth;
+    wmEnter(call, HELIX_MANAGED_CALLER_SP(), slots, before,
+            *(uintptr_t *)HELIX_MANAGED_RET_SLOT());
+    WmFloats r = {0, 0};
+    if (depth > 0) {
+        r = wmTestFloats(depth - 1);
+    }
+    wmAt(depth);
+    wmLeave(call, before);
+    return (WmInts){(long)r.a + depth, (long)r.b + 1};
+}
+
+NO_SANITIZE static WM_FRAME WmFloats wmTestFloats(int depth) {
+    void *volatile slots[3];
+    uintptr_t before[2];
+    const int call = wmCalls - 1 - depth;
+    wmEnter(call, HELIX_MANAGED_CALLER_SP(), slots, before,
+            *(uintptr_t *)HELIX_MANAGED_RET_SLOT());
+    WmInts r = {0, 0};
+    if (depth > 0) {
+        r = wmTestInts(depth - 1);
+    }
+    wmAt(depth);
+    wmLeave(call, before);
+    return (WmFloats){(double)(r.a + depth), (double)(r.b + 1)};
+}
+
+NO_SANITIZE static WM_FRAME bool wmReturnAddressesAreSigned(void) {
+#if defined(__aarch64__)
+    const uintptr_t *record = (uintptr_t *)__builtin_frame_address(0);
+    return HelixStackMap_StripReturnAddr(record[1]) != record[1];
+#else
+    return false;
+#endif
+}
+
+static NOINLINE void wmRun(int calls) {
+    wmCalls = calls;
+    wmMoved = 0;
+    const WmInts r = wmTestInts(calls - 1);
+    assert(r.a == (long)calls * (calls - 1) / 2 && r.b == calls);
+}
+
+// The pause of a young collection leaves the frames below the trap to the time
+// after it, and the program never sees a reference that isn't updated.
+NOINLINE void test_stack_watermark(void) {
+    printf("[Regression] Deep frames are read outside of the pause... ");
+    if (wmReturnAddressesAreSigned()) {
+        printf("skipped, no traps where return addresses are signed\n");
+        return;
+    }
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    wmRun(WM_LEARN_CALLS);
+    uint8_t buf[1024];
+    memset(buf, 0, sizeof(buf));
+    HelixStackMap parsed;
+    assert(HelixStackMap_Parse(&parsed, buf, wmWriteMap(buf)));
+    (void)HelixRoots_InitStackMap();
+    for (int mode = 2; mode > 0; mode--) {
+        const int oldMode = HelixWm_SetModeForTest(mode);
+        HelixStackMap map = parsed;
+        const bool wasAvailable = HelixRoots_SwapStackMapForTest(&map, true);
+        wmRun(WM_CALLS);
+        HelixRoots_SwapStackMapForTest(&map, wasAvailable);
+        assert(!HelixWm_IsArmed(currentMutatorThread));
+        // Each object moved, but for regions that stale words keep
+        assert(wmMoved > WM_CALLS);
+        (void)HelixWm_SetModeForTest(oldMode);
+    }
+    HelixStackMap_Destroy(&parsed);
+    printf("PASS\n");
+}
+#else
+NOINLINE void test_stack_watermark(void) {}
+#endif
 #else
 void test_managed_frames_walked(void) {}
+void test_stack_watermark(void) {}
 #endif
 
 #if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)

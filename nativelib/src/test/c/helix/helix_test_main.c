@@ -276,8 +276,7 @@ static const HelixTestEntry kHelixTests[] = {
      "test_stack_root_frame_exception_unwind_overwrite_and_cycle_guards",
      test_stack_root_frame_exception_unwind_overwrite_and_cycle_guards},
     {"statepoint", "test_vt_stack_roots_swap", test_vt_stack_roots_swap},
-    {"statepoint", "test_stack_watermark_skips_unchanged_frames",
-     test_stack_watermark_skips_unchanged_frames},
+    {"statepoint", "test_stack_watermark", test_stack_watermark},
     {"statepoint", "test_unmanaged_yield_preserves_anchor_and_state",
      test_unmanaged_yield_preserves_anchor_and_state},
 #endif

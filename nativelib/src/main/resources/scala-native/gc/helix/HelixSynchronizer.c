@@ -25,6 +25,7 @@
 #include <stdint.h>
 #if defined(SCALANATIVE_GC_HELIX)
 
+#include "HelixStackWatermark.h"
 #include "HelixSynchronizer.h"
 #include "HelixMutator.h"
 #include "HelixHeap.h"
@@ -1643,9 +1644,16 @@ static void prepareFork(void) {
     // the calling thread or a vanished sibling may already hold them.
     // afterForkChild() defensively reinitializes locks, clears active GC
     // flags/queues/csetTable/cyclePinned, and completes deferred reclamation.
+#if defined(HELIX_WM_SUPPORTED)
+    HelixWm_BeforeFork();
+#endif
 }
 
-static void afterForkParent(void) {}
+static void afterForkParent(void) {
+#if defined(HELIX_WM_SUPPORTED)
+    HelixWm_AfterForkParent();
+#endif
+}
 
 static void afterForkChild(void) {
     HelixLockdep_AfterForkChild();

@@ -796,20 +796,33 @@ static void helixPinExactRoot(HelixRootScanCtx *ctx, HelixRegion *r,
 }
 
 #if defined(HELIX_WM_SUPPORTED)
-// The walk goes over these frames, but their callees can have written to them.
-NO_SANITIZE static void helixVisitSkippedRawWords(HelixRootScanCtx *ctx,
-                                                  const HelixWmScan *scan) {
+// Reads the words of the frames that are left to HelixWm_HealPending which keep
+// objects where they are.
+NO_SANITIZE static void helixVisitSpecialWords(HelixRootScanCtx *ctx,
+                                               const MutatorThread *thread) {
     HelixHeap *const heap = ctx->heap;
     const uintptr_t span = (uintptr_t)ctx->committed << heap->regionShift;
-    for (uint32_t i = 0; i < scan->rawKept; i++) {
-        void **const word = scan->rawWords[i];
-        const uintptr_t offset = (uintptr_t)*word - heap->heapBase;
-        if (offset >= span) {
+    for (uint32_t i = 0; i < thread->wmSpecialCount; i++) {
+        const uintptr_t special = thread->wmSpecials[i];
+        void **const slot = (void **)(special & ~HELIX_WM_SPECIAL_BOX);
+        const uintptr_t word = (uintptr_t)*slot;
+        const uintptr_t offset = word - heap->heapBase;
+        if ((uintptr_t)slot < thread->wmTrap.at.sp || offset >= span) {
             continue;
         }
         const uint32_t region = (uint32_t)(offset >> heap->regionShift);
-        if (((ctx->youngBits[region >> 6] >> (region & 63u)) & 1ULL) != 0ULL) {
-            helixStatepointNoteSlot(heap, word, true, NULL, ctx);
+        if (((ctx->youngBits[region >> 6] >> (region & 63u)) & 1ULL) == 0ULL) {
+            continue;
+        }
+        if ((special & HELIX_WM_SPECIAL_BOX) == 0) {
+            helixStatepointNoteSlot(heap, slot, true, NULL, ctx);
+            continue;
+        }
+        HelixRegion *const r = &heap->regions[region];
+        if (ctx->onRoot == NULL &&
+            !HelixRegion_IsInactiveState((HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_relaxed))) {
+            helixPinRawPtrRootTarget(ctx, r, word);
         }
     }
 }
@@ -894,6 +907,17 @@ static inline const HelixStackMapEntry *helixAnchorRecordFor(uintptr_t word) {
     return HelixStackMap_FindRecord(&g_rootsStackMap, ret - g_rootsPieSlide);
 }
 
+// The return address at `slot` of the stack of `thread`, whose state is locked.
+NO_SANITIZE static inline uintptr_t helixReturnWord(MutatorThread *thread,
+                                                    uintptr_t slot) {
+#if defined(HELIX_WM_SUPPORTED)
+    return HelixWm_ReturnWord(thread, slot);
+#else
+    (void)thread;
+    return *(const uintptr_t *)slot;
+#endif
+}
+
 // The slot the precise walk of `thread` starts at, or 0 when its stack has to
 // be scanned conservatively. Never a guess: the slot comes from a runtime
 // entry that managed code called (see HELIX_MANAGED_ENTRY), and the address
@@ -932,7 +956,7 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
             return 0;
         }
         const HelixStackMapEntry *rec =
-            helixAnchorRecordFor(*(uintptr_t *)soft);
+            helixAnchorRecordFor(helixReturnWord(thread, soft));
         if (rec == NULL || rec->stackSize == 0 ||
             (rec->stackSize % sizeof(void *)) != 0 ||
             rec->stackSize > hi - soft) {
@@ -942,11 +966,8 @@ NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
             soft + sizeof(void *) + (uintptr_t)rec->stackSize;
         const uintptr_t callerSp = callerSlot + sizeof(void *);
 #endif
-#if defined(HELIX_WM_SUPPORTED)
-        HelixWm_RestoreAt(thread, callerSlot);
-#endif
         if (!HelixFrame_IsSlotInRange(callerSlot, lo, hi) ||
-            helixAnchorRecordFor(*(uintptr_t *)callerSlot) == NULL) {
+            helixAnchorRecordFor(helixReturnWord(thread, callerSlot)) == NULL) {
             return 0;
         }
         *startSp = callerSp;
@@ -1182,9 +1203,6 @@ typedef struct HelixStackSpan {
     uintptr_t lastRet;
     size_t frames;
     size_t slots;
-#if defined(HELIX_WM_SUPPORTED)
-    HelixWmScan *watermark; // NULL without return barriers
-#endif
 } HelixStackSpan;
 #endif
 
@@ -1208,20 +1226,18 @@ NO_SANITIZE static HelixFramePlace helixGuessFirstFrame(uintptr_t from,
 
 // Reports the references of the frame. Only the young pause passes
 // `youngOnly`, for which most references need nothing but the look at their
-// region here. Returns whether the next young pause has to read the frame
-// again even if it has not run.
+// region here.
 NO_SANITIZE
-static inline bool helixVisitFrame(HelixRootScanCtx *ctx,
+static inline void helixVisitFrame(HelixRootScanCtx *ctx,
                                    const HelixFrame *frame,
                                    const HelixStackMapLocation *locs,
-                                   bool youngOnly, bool watermark) {
+                                   bool youngOnly) {
     HelixHeap *const heap = ctx->heap;
     const uintptr_t heapBase = heap->heapBase;
     const uint8_t shift = heap->regionShift;
     const uintptr_t heapSpan = (uintptr_t)ctx->committed << shift;
     const uint64_t *const youngBits = ctx->youngBits;
     const uint32_t count = frame->record->numLocations;
-    bool young = false;
     for (uint32_t i = 0; i < count; i++) {
         void **const slot = HelixFrame_Slot(frame, &locs[i]);
         void **const baseSlot = HelixFrame_BaseSlot(frame, locs, i);
@@ -1236,20 +1252,12 @@ static inline bool helixVisitFrame(HelixRootScanCtx *ctx,
             }
             const uint32_t region = (uint32_t)(offset >> shift);
             if (((youngBits[region >> 6] >> (region & 63u)) & 1ULL) == 0ULL) {
-#if defined(HELIX_WM_SUPPORTED)
-                // One that is pinned for now may move in the next pause.
-                young =
-                    young || (watermark && HelixWm_RegionIsYoung(heap, region));
-#endif
                 continue;
             }
-            young = true;
         }
         helixStatepointNoteSlot(heap, slot, locs[i].isDerived != 0, baseSlot,
                                 ctx);
     }
-    (void)watermark;
-    return young;
 }
 
 // Reads the managed frames from the one at `at` on, and adds them to `span`.
@@ -1261,54 +1269,30 @@ NO_SANITIZE static void helixWalkManagedFrames(HelixRootScanCtx *ctx,
     const bool youngOnly = ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
                            ctx->useYoungBits && !g_smPinPrecise &&
                            ctx->preciseOut != NULL && ctx->pinRegions;
-#if defined(HELIX_WM_SUPPORTED)
-    HelixWmScan *const wm = span->watermark;
-#endif
     span->start = span->end = at.sp;
     for (;;) {
 #if defined(HELIX_WM_SUPPORTED)
-        if (wm != NULL && at.sp == wm->skipSp && thread->wmSpanEnd <= limit) {
-            wm->skipped = true;
-            helixVisitSkippedRawWords(ctx, wm);
+        if (youngOnly && HelixWm_IsArmed(thread) && thread->wmSurveyed &&
+            at.retSlot == thread->wmTrap.at.retSlot &&
+            thread->wmSpanEnd <= limit) {
+            helixVisitSpecialWords(ctx, thread);
+            HelixWm_Defer(thread);
             span->end = thread->wmSpanEnd;
-            span->frames += wm->skipHeight;
             return;
         }
 #endif
         HelixFrame frame;
-        if (!HelixFrame_Open(&frame, &g_rootsStackMap, g_rootsPieSlide, at,
-                             limit)) {
+        if (!HelixFrame_IsSlotInRange(at.retSlot, 0, limit) ||
+            !HelixFrame_OpenWith(&frame, &g_rootsStackMap, g_rootsPieSlide, at,
+                                 helixReturnWord(thread, at.retSlot), limit)) {
             return;
         }
         const HelixStackMapLocation *locs =
             HelixStackMap_Locations(&g_rootsStackMap, frame.record);
-#if defined(HELIX_WM_SUPPORTED)
-        if (wm != NULL && span->frames > 0) {
-            HelixWm_NoteCaller(wm, (uintptr_t *)at.retSlot, frame.ret, at.sp);
-        }
-#endif
         if (!HelixFrame_HasAllSlots(&frame, locs)) {
             return;
         }
-#if defined(HELIX_WM_SUPPORTED)
-        bool dirty = helixVisitFrame(ctx, &frame, locs, youngOnly, wm != NULL);
-        if (wm != NULL) {
-            for (uint32_t i = 0; i < frame.record->numLocations; i++) {
-                // A callee can write to a word like this, so the next pause has
-                // to read it again.
-                if (UNLIKELY(locs[i].isDerived != 0) &&
-                    locs[i].baseLocIndex == HELIX_SM_NO_BASE &&
-                    !HelixWm_NoteRawWord(wm,
-                                         HelixFrame_Slot(&frame, &locs[i]))) {
-                    dirty = true;
-                }
-            }
-            HelixWm_NoteFrame(wm, frame.sp, dirty);
-        }
-#else
-        (void)thread;
-        (void)helixVisitFrame(ctx, &frame, locs, youngOnly, false);
-#endif
+        helixVisitFrame(ctx, &frame, locs, youngOnly);
         if (span->frames == 0) {
             span->firstRet = frame.ret;
         }
@@ -1386,16 +1370,12 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                             thread->threadInfo, ranges);
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
 #if defined(HELIX_WM_SUPPORTED)
-    const bool wmOn =
-        HelixWm_IsEnabled() && !g_smShadowMode && !g_smHeuristicStart;
-    HelixWmScan wm;
-    uintptr_t wmSpanEnd = 0;
+    const bool wmOn = HelixWm_IsEnabled();
+    HelixWmGuard wmGuard;
     if (wmOn) {
-        HelixWm_BeginScan(thread, (uintptr_t)rangeStart,
-                          ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
-                              ctx->useYoungBits && !g_smPinPrecise &&
-                              ctx->preciseOut != NULL && ctx->pinRegions,
-                          &wm);
+        HelixWm_Lock(thread, &wmGuard);
+        HelixWm_Validate(thread, (uintptr_t)rangeStart);
+        HelixWm_HealAll(ctx->heap, thread);
     }
 #endif
     size_t spPreciseFrames = 0;
@@ -1445,14 +1425,8 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
             }
             if (start.retSlot != 0) {
                 uint64_t tWalk0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
-#if defined(HELIX_WM_SUPPORTED)
-                span.watermark = wmOn ? &wm : NULL;
-#endif
                 helixWalkManagedFrames(ctx, thread, start, (uintptr_t)to,
                                        &span);
-#if defined(HELIX_WM_SUPPORTED)
-                wmSpanEnd = span.end;
-#endif
                 spPreciseFrames += span.frames;
                 spPreciseSlots += span.slots;
                 if (tWalk0)
@@ -1576,7 +1550,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
 #endif
 #if defined(HELIX_WM_SUPPORTED)
     if (wmOn) {
-        HelixWm_EndScan(thread, &wm, wmSpanEnd);
+        HelixWm_Unlock(thread, &wmGuard);
     }
 #endif
     const size_t pinsAfterStack = ctx->youngPins;
@@ -1608,7 +1582,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
         }
     }
     // Always scan active stack-allocated closure root frames, even when
-    // HelixStackWatermark skips their owning cold frames.
+    // HelixStackWatermark leaves their frames for later.
     scanStackRootFrames(ctx, thread, stackTop);
     if (g_smLogMode >= 1) {
         atomic_fetch_add_explicit(&g_spPinsStack,
@@ -1800,6 +1774,115 @@ size_t HelixRoots_CollectLargeThreadStackChunks(MutatorThread *thread,
     }
     return produced;
 }
+
+#if defined(HELIX_WM_SUPPORTED)
+// The stack of a stopped thread. Returns false if the thread is not on it.
+static bool helixStoppedStack(MutatorThread *thread, uintptr_t *top,
+                              StackScanRange ranges[2], int *nRanges) {
+    if (atomic_load_explicit(&thread->inHost, memory_order_acquire) ||
+        thread->stackBottom == NULL) {
+        return false;
+    }
+    word_t **stackTop = (word_t **)atomic_load_explicit(
+        &thread->gcEntryStackTop, memory_order_acquire);
+    if (stackTop == NULL) {
+        stackTop = HelixMutatorThread_GetStackTop(thread, false);
+    }
+    if (stackTop == NULL) {
+        return false;
+    }
+#ifdef SCALANATIVE_THREAD_ALT_STACK
+    if (thread->threadInfo != NULL && thread->threadInfo->stackTop != NULL &&
+        (isOnSignalHandlerStack(thread->threadInfo, stackTop) ||
+         !isOnThreadStack(thread->threadInfo, stackTop))) {
+        return false;
+    }
+#endif
+    word_t **const bottom = (word_t **)threadStackScanBottom(
+        thread->threadInfo, stackTop, thread->stackBottom);
+    if (stackTop >= bottom) {
+        return false;
+    }
+    *top = (uintptr_t)stackTop;
+    *nRanges =
+        threadStackScanableRanges(stackTop, bottom, thread->threadInfo, ranges);
+    return true;
+}
+
+// How much of the stack a young pause has to read.
+static uintptr_t helixUnreadStackBytes(MutatorThread *thread, uintptr_t top,
+                                       const StackScanRange ranges[2],
+                                       int nRanges) {
+    uintptr_t bytes = 0;
+    for (int i = 0; i < nRanges; i++) {
+        uintptr_t end = (uintptr_t)ranges[i].to;
+        if (HelixWm_IsArmed(thread) && thread->wmTrap.at.sp >= top &&
+            thread->wmTrap.at.sp < end) {
+            end = thread->wmTrap.at.sp;
+        }
+        if (end > (uintptr_t)ranges[i].from) {
+            bytes += end - (uintptr_t)ranges[i].from;
+        }
+    }
+    return bytes;
+}
+
+static bool helixArmStack(MutatorThread *thread) {
+    uintptr_t top;
+    StackScanRange ranges[2];
+    int nRanges;
+    if (!helixStoppedStack(thread, &top, ranges, &nRanges) ||
+        helixUnreadStackBytes(thread, top, ranges, nRanges) <
+            HelixWm_MinStackBytes()) {
+        return false;
+    }
+    bool armed = false;
+    HelixWmGuard guard;
+    HelixWm_Lock(thread, &guard);
+    HelixWm_Validate(thread, top);
+    HelixFramePlace start = {0};
+    start.retSlot = helixResolveManagedAnchor(
+        thread, top, (uintptr_t)ranges[nRanges - 1].to, &start.sp);
+#if defined(HELIX_MANAGED_ANCHOR_AARCH64)
+    if (start.retSlot != 0) {
+        start.fp = *((uintptr_t *)start.retSlot - 1);
+    }
+#endif
+    for (int i = 0; i < nRanges && start.retSlot != 0 && !armed; i++) {
+        if (start.retSlot >= (uintptr_t)ranges[i].from &&
+            start.retSlot < (uintptr_t)ranges[i].to) {
+            armed = HelixWm_ArmBelow(thread, start, (uintptr_t)ranges[i].to);
+        }
+    }
+    HelixWm_Unlock(thread, &guard);
+    return armed;
+}
+
+bool HelixRoots_ArmDeepStacksSTW(HelixHeap *heap) {
+    (void)heap;
+    if (g_smShadowMode || g_smHeuristicStart || g_smPinPrecise ||
+        !HelixRoots_InitStackMap()) {
+        return false;
+    }
+    uintptr_t total = 0;
+    HelixMutatorThreads_ForEach(thread) {
+        uintptr_t top;
+        StackScanRange ranges[2];
+        int nRanges;
+        if (helixStoppedStack(thread, &top, ranges, &nRanges)) {
+            const uintptr_t bytes =
+                helixUnreadStackBytes(thread, top, ranges, nRanges);
+            total += bytes >= HelixWm_MinStackBytes() ? bytes : 0;
+        }
+    }
+    if (total < HelixWm_MinTotalBytes()) {
+        return false;
+    }
+    bool any = false;
+    HelixMutatorThreads_ForEach(thread) { any = helixArmStack(thread) || any; }
+    return any;
+}
+#endif
 
 NO_SANITIZE void HelixRoots_ScanThreadStackWithChunking(HelixRootScanCtx *ctx,
                                                         MutatorThread *thread,
@@ -2207,11 +2290,6 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
                                       HelixRootObjectCallback onRoot,
                                       void *userCtx,
                                       HelixPreciseRootList *preciseOut) {
-#if defined(HELIX_WM_SUPPORTED)
-    if (filter != HELIX_ROOT_FILTER_YOUNG_ONLY && HelixWm_IsEnabled()) {
-        HelixWm_BumpFullCycleGen();
-    }
-#endif
     atomic_thread_fence(memory_order_seq_cst);
     HelixLocalStack rawYoungStack;
     HelixLocalStack *rawYoungPtr = NULL;
@@ -2644,6 +2722,13 @@ void HelixRoots_PrepareStackMap(bool callerIsMutator) {
     (void)HelixRoots_InitStackMap();
     helix_leaveUnmanagedForGcWork(switched);
 }
+
+#if defined(HELIX_WM_SUPPORTED)
+const HelixStackMap *HelixRoots_StackMap(uintptr_t *slide) {
+    *slide = g_rootsPieSlide;
+    return g_smAvailable ? &g_rootsStackMap : NULL;
+}
+#endif
 
 void HelixRoots_AfterForkChild(void) {
     if (atomic_load_explicit(&g_smInitState, memory_order_relaxed) == 2) {
