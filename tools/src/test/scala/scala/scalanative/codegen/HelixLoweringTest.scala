@@ -13206,6 +13206,90 @@ class HelixLoweringTest extends CodeGenSpec {
             case _ => false
           }
 
+        // Turns each inline encode of a pinned reference into one call of a late
+        // encode helper, as precise stack scanning emits it; also returns the ids
+        // of those calls.
+        def withLateEncodes(
+            insts: Seq[nir.Inst]
+        ): (Seq[nir.Inst], Seq[nir.Local]) = {
+          val ops = insts.collect {
+            case nir.Inst.Let(id, op, _) => id -> op
+          }.toMap
+          def from(v: nir.Val)(
+              operand: PartialFunction[nir.Op, nir.Val]
+          ): Option[nir.Val] = v match {
+            case nir.Val.Local(id, _) => ops.get(id).collect(operand)
+            case _                    => None
+          }
+          val dead = Set.newBuilder[nir.Local]
+          val encodes = Seq.newBuilder[nir.Local]
+          val helper = HelixBarriers.LateRefHelper.encode(
+            HelixBarriers.LateRefHelper.HeapOnly,
+            nonNull = true
+          )
+          val rewritten = insts.flatMap {
+            case let @ nir.Inst.Let(
+                  id,
+                  nir.Op.Conv(nir.Conv.Trunc, nir.Type.Int, shifted),
+                  _
+                ) =>
+              val source = for {
+                offset <- from(shifted) {
+                  case nir.Op.Bin(nir.Bin.Lshr, _, v, _) => v
+                }
+                addr <- from(offset) {
+                  case nir.Op.Bin(nir.Bin.Isub, _, v, _) => v
+                }
+                pinned <- from(addr) {
+                  case nir.Op.Conv(nir.Conv.Ptrtoint, _, v) => v
+                }
+                ptr <- from(pinned) {
+                  case nir.Op.Call(_, nir.Val.Global(pin, _), Seq(v))
+                      if pin.show.contains("pin_ref_reg") =>
+                    v
+                }
+                ref <- from(ptr) {
+                  case nir.Op.Conv(nir.Conv.Bitcast, _, v) => v
+                }
+              } yield {
+                Seq(shifted, offset, addr, pinned).foreach {
+                  case nir.Val.Local(l, _) => dead += l
+                  case _                   => ()
+                }
+                ref
+              }
+              source.fold(Seq[nir.Inst](let)) { ref =>
+                encodes += id
+                val obj = nir.Local(id.id + 1000000000L)
+                Seq(
+                  nir.Inst.Let(
+                    obj,
+                    nir.Op.Conv(nir.Conv.Bitcast, nir.Rt.Object, ref),
+                    nir.Next.None
+                  )(let.pos, let.scopeId),
+                  nir.Inst.Let(
+                    id,
+                    nir.Op.Call(
+                      helper.sig,
+                      helper.value,
+                      Seq(nir.Val.Local(obj, nir.Rt.Object))
+                    ),
+                    nir.Next.None
+                  )(let.pos, let.scopeId)
+                )
+              }
+            case inst => Seq(inst)
+          }
+          val unused = dead.result()
+          (
+            rewritten.filter {
+              case nir.Inst.Let(id, _, _) => !unused(id)
+              case _                      => true
+            },
+            encodes.result()
+          )
+        }
+
         // 1. Positive: non-escaping fresh array initializing distinct const slots
         // across safepoints elides all SATB barriers while preserving Card marks.
         val buildOrig =
@@ -13304,6 +13388,52 @@ class HelixLoweringTest extends CodeGenSpec {
           s"Stripping SATB on store after self-reference must fail V3/V6 (compressed=$compressed), got ${exSelf.rule}",
           exSelf.rule == "V3" || exSelf.rule == "V6"
         )
+        if (compressed) {
+          // The same method with out-of-line encodes, as precise stack scanning
+          // emits them: the encode call alone does not escape the object.
+          val (lateInsts, encodes) = withLateEncodes(selfLow.insts)
+          assertEquals("late encodes", 1, encodes.size)
+          HelixBarrierVerifier.verify(selfLow, selfOrig.insts, lateInsts)
+          val exLateSelf = assertThrows(
+            classOf[HelixBarrierVerificationException],
+            () =>
+              HelixBarrierVerifier.verify(
+                selfLow,
+                selfOrig.insts,
+                stripSatbCalls(lateInsts)
+              )
+          )
+          assertEquals("V6", exLateSelf.rule)
+
+          // An encoding that goes anywhere but into a store does escape it.
+          val leaked = lateInsts.flatMap {
+            case let @ nir.Inst.Let(id, _, _) if id == encodes.head =>
+              Seq(
+                let,
+                nir.Inst.Let(
+                  nir.Local(id.id + 2000000000L),
+                  nir.Op.Call(
+                    nir.Type.Function(Seq(nir.Type.Int), nir.Type.Unit),
+                    nir.Val.Global(
+                      nir.Global.Member(
+                        nir.Global.Top("__extern"),
+                        nir.Sig.Extern("takes_an_encoding")
+                      ),
+                      nir.Type.Ptr
+                    ),
+                    Seq(nir.Val.Local(id, nir.Type.Int))
+                  ),
+                  nir.Next.None
+                )(let.pos, let.scopeId)
+              )
+            case inst => Seq(inst)
+          }
+          val exLeaked = assertThrows(
+            classOf[HelixBarrierVerificationException],
+            () => HelixBarrierVerifier.verify(selfLow, selfOrig.insts, leaked)
+          )
+          assertEquals("V6", exLeaked.rule)
+        }
 
         // 5. RTTI flags for scala.scalanative.unsafe.Ptr (BoxedPtr):
         // HasConservativeFields + ImmutableRawPtrFields + SingleRawPtrAt0,

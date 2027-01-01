@@ -1377,7 +1377,8 @@ private[scalanative] object HelixBarrierVerifier {
     // encoding (never stored as raw ints, passed to calls, or returned; encoded
     // `Int`s feed only `Store`/`AtomicStore`/`AtomicUpdate`/`CmpXchg` `storeVal`
     // where `killUnescapedVal` kills their `encodedOrigSources` after the write).
-    val nonEscapingBarrierPtrtointIds: Set[Long] = {
+    // A late encode call is one more way to write that encoding.
+    val nonEscapingBarrierAddrIds: Set[Long] = {
       val useOps = mutable.LongMap.empty[mutable.ArrayBuffer[(Long, nir.Op)]]
       val usedInTerm = mutable.Set.empty[Long]
       def recUseVal(v: nir.Val, uid: Long, uop: nir.Op): Unit = v match {
@@ -1539,6 +1540,8 @@ private[scalanative] object HelixBarrierVerifier {
               res += lid
             }
           }
+        case (lid, nir.Op.Call(_, nir.Val.Global(callee, _), _)) if externName(callee).exists(EncodeExterns.contains) =>
+          if (isCompressedEncodeValFeedingStore(lid, 0)) res += lid
         case _ => ()
       }
       res.toSet
@@ -2437,7 +2440,8 @@ private[scalanative] object HelixBarrierVerifier {
                   }
                 }
               } else {
-                if (extOpt.exists(nm => PinRefRegExterns.contains(nm) || nm.startsWith("llvm.prefetch"))) {
+                if (extOpt.exists(nm => PinRefRegExterns.contains(nm) || nm.startsWith("llvm.prefetch")) ||
+                    nonEscapingBarrierAddrIds.contains(lid)) {
                   ()
                 } else if (extOpt.exists(LoadBarrierExterns.contains)) {
                   args.headOption.foreach(killUnescapedVal(curFreshUnescaped, _))
@@ -2473,7 +2477,7 @@ private[scalanative] object HelixBarrierVerifier {
               clearAtSafepoint()
 
             case nir.Op.Conv(nir.Conv.Ptrtoint, _, v) =>
-              if (!nonEscapingBarrierPtrtointIds.contains(lid)) {
+              if (!nonEscapingBarrierAddrIds.contains(lid)) {
                 killUnescapedVal(curFreshUnescaped, v)
               }
               if (curCtorThisState > 0 && canonValId(v) == ctorFreshThisCidOpt) {
@@ -4022,7 +4026,8 @@ private[scalanative] object HelixBarrierVerifier {
                   }
                 }
               } else {
-                if (extOpt.exists(nm => PinRefRegExterns.contains(nm) || nm.startsWith("llvm.prefetch"))) {
+                if (extOpt.exists(nm => PinRefRegExterns.contains(nm) || nm.startsWith("llvm.prefetch")) ||
+                    nonEscapingBarrierAddrIds.contains(id.id)) {
                   ()
                 } else if (extOpt.exists(LoadBarrierExterns.contains)) {
                   args.headOption.foreach(killUnescapedVal(curFreshUnescaped, _))
@@ -4118,7 +4123,7 @@ private[scalanative] object HelixBarrierVerifier {
               }
 
             case nir.Op.Conv(nir.Conv.Ptrtoint, toty, v) =>
-              if (!nonEscapingBarrierPtrtointIds.contains(id.id)) {
+              if (!nonEscapingBarrierAddrIds.contains(id.id)) {
                 killUnescapedVal(curFreshUnescaped, v)
               }
               if (isBoxedPtrVal(v) && !isBoxedPtrType(toty)) {
