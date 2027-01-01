@@ -30,6 +30,7 @@ private[codegen] trait MetadataCodeGen { self: AbstractCodeGen =>
   final val generateDebugMetadata = self.meta.config.sourceLevelDebuggingConfig.enabled
   final val generateLocalVariables =
     self.meta.config.sourceLevelDebuggingConfig.generateLocalVariables
+  protected var suppressDebugMetadata: Boolean = false
 
   /* Without optimizations LLVM tracks a `llvm.dbg.value` only until the
    * register holding it is reused, so most locals are unavailable to the
@@ -53,7 +54,7 @@ private[codegen] trait MetadataCodeGen { self: AbstractCodeGen =>
       debugInfo.localNames.get(id).exists(mutableVariableNames.contains)
 
   protected def collectLocalVariables(insts: Seq[nir.Inst], debugInfo: DebugInfo): Unit =
-    if (generateLocalVariables) {
+    if (generateLocalVariables && !suppressDebugMetadata) {
       mutableVariableNames = DebugVariables.mutableVariableNames(insts, debugInfo.localNames)
       def spill(id: nir.Local, ty: nir.Type): Unit =
         if (debugInfo.localNames.contains(id) && canHaveDebugValue(ty))
@@ -121,7 +122,8 @@ private[codegen] trait MetadataCodeGen { self: AbstractCodeGen =>
 
   /** Gives the last instruction the location, if debug metadata is generated. */
   def dbgLocation(pos: nir.SourcePosition, scopeId: nir.ScopeId): Unit =
-    if (generateDebugMetadata) functionBuilder.setDebugLoc(toDILocation(pos, scopeId))
+    if (generateDebugMetadata && !suppressDebugMetadata)
+      functionBuilder.setDebugLoc(toDILocation(pos, scopeId))
 
   def dbgLocalValue(id: nir.Local, ty: nir.Type, argIdx: Option[Int] = None)(
       srcPosition: nir.SourcePosition,
@@ -146,7 +148,7 @@ private[codegen] trait MetadataCodeGen { self: AbstractCodeGen =>
       isVar: Boolean,
       argIdx: Option[Int]
   )(id: nir.Local, ty: nir.Type, srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit =
-    if (generateLocalVariables && canHaveDebugValue(ty)) {
+    if (generateLocalVariables && !suppressDebugMetadata && canHaveDebugValue(ty)) {
       debugInfo.localNames.get(id).foreach { localName =>
         val flags = if (localName == "this") ir.DIFlags.Artificial else ir.DIFlags.Zero
 

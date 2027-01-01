@@ -850,6 +850,24 @@ private[scalanative] object HelixBarrierVerifier {
               case nir.Op.Bin(nir.Bin.Or | nir.Bin.Xor, dstTy, lhs, rhs) =>
                 val lId = canonValId(lhs)
                 val rId = canonValId(rhs)
+                if (isPointerSizedIntType(dstTy, is32Bit)) {
+                  lId.flatMap(encDerivedInts.get).orElse(rId.flatMap(encDerivedInts.get)).foreach { rootEnc =>
+                    if (!encDerivedInts.contains(lid)) {
+                      encDerivedInts(lid) = rootEnc
+                      changed = true
+                    }
+                  }
+                  val xorRoots =
+                    lId.flatMap(encDerivedRootSets.get).getOrElse(Set.empty) ++
+                      rId.flatMap(encDerivedRootSets.get).getOrElse(Set.empty)
+                  if (xorRoots.nonEmpty) {
+                    val prev = encDerivedRootSets.getOrElse(lid, Set.empty)
+                    if (!xorRoots.subsetOf(prev)) {
+                      encDerivedRootSets(lid) = prev ++ xorRoots
+                      changed = true
+                    }
+                  }
+                }
                 val lTaint = lId.exists(ptrtointTainted.contains)
                 val rTaint = rId.exists(ptrtointTainted.contains)
                 if (isPointerSizedIntType(dstTy, is32Bit) && (lTaint != rTaint) &&
@@ -1807,6 +1825,41 @@ private[scalanative] object HelixBarrierVerifier {
               if (allFreshYoung) {
                 fYoung = fYoung + paramCid
                 everFreshYoungAllocated += paramCid
+              }
+            }
+            if (blk.params(pIdx).ty == nir.Type.Bool) {
+              var agreedPolarity: Option[Boolean] = None
+              var allAgree = true
+              var vi = 0
+              while (vi < visitedNonUnwind.size && allAgree) {
+                val (pred, predOut) = visitedNonUnwind(vi)
+                val edgesToBlk = pred.outEdges.filter(e => e.to == blk && !e.next.isInstanceOf[nir.Next.Unwind])
+                if (edgesToBlk.isEmpty) {
+                  allAgree = false
+                } else {
+                  edgesToBlk.foreach { e =>
+                    e.next match {
+                      case nir.Next.Label(_, args) if pIdx < args.size =>
+                        val polOpt = canonValId(args(pIdx)).flatMap(predOut.liveEvacConds.get)
+                        polOpt match {
+                          case Some(pol) =>
+                            agreedPolarity match {
+                              case None                      => agreedPolarity = Some(pol)
+                              case Some(prev) if prev == pol => ()
+                              case _                         => allAgree = false
+                            }
+                          case None => allAgree = false
+                        }
+                      case _ => allAgree = false
+                    }
+                  }
+                }
+                vi += 1
+              }
+              if (allAgree) {
+                agreedPolarity.foreach { pol =>
+                  lEvacConds = lEvacConds + (paramCid -> pol)
+                }
               }
             }
             pIdx += 1

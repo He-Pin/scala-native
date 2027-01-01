@@ -1245,7 +1245,26 @@ private[scalanative] object HelixLoopVersioning {
             )
 
             val refillParams = hParams.map(p => nir.Val.Local(fresh(), p.ty))
+            val refillByOrig =
+              hParams.zip(refillParams).map { case (origP, refP) => origP.id -> refP }.toMap
+            val refillBackedgeL = fresh()
             buf.label(stripRefillL, refillParams)
+            val refillIdx = refillParams(spec.idxParamPos)
+            val refillHasMore =
+              buf.comp(nir.Comp.Slt, nir.Type.Int, refillIdx, spec.boundVal, nir.Next.None)
+            val refillExitArgs = spec.exitNext.args.map {
+              case nir.Val.Local(id, _) if refillByOrig.contains(id) => refillByOrig(id)
+              case other                                             => other
+            }
+            // Exit directly when the loop finished within this strip (zero GC
+            // yieldpoint poll and zero clobber on 1-strip short loops <= 1024
+            // iterations); only multi-strip continuations take the backedge.
+            buf.branch(
+              refillHasMore,
+              nir.Next.Label(refillBackedgeL, Nil),
+              routeToExitFrom(plan.header.id, spec.exitNext.id, refillExitArgs, id => refillByOrig(id))
+            )
+            buf.label(refillBackedgeL, Nil)
             buf.jump(nir.Next.Label(outerHeaderL, refillParams))
 
             emitExitMergeBlock(buf)
@@ -1362,7 +1381,33 @@ private[scalanative] object HelixLoopVersioning {
             )
 
             val refillParams = hParams.map(p => nir.Val.Local(fresh(), p.ty))
+            val refillByOrig =
+              hParams.zip(refillParams).map { case (origP, refP) => origP.id -> refP }.toMap
+            val refillBackedgeL = fresh()
             buf.label(stripRefillL, refillParams)
+            val refillIdx = refillParams(spec.idxParamPos)
+            val refillExitArgs = spec.exitNext.args.map {
+              case nir.Val.Local(id, _) if refillByOrig.contains(id) => refillByOrig(id)
+              case other                                             => other
+            }
+            // Exit directly when the loop finished within this strip (zero GC
+            // yieldpoint poll and zero clobber on 1-strip short loops <= 1024
+            // iterations); only multi-strip continuations take the backedge.
+            val refillContinueComp =
+              if (spec.isIneExit) nir.Comp.Ine
+              else if (spec.step > 0) {
+                if (spec.isInclusive) nir.Comp.Sle else nir.Comp.Slt
+              } else {
+                if (spec.isInclusive) nir.Comp.Sge else nir.Comp.Sgt
+              }
+            val refillHasMore =
+              buf.comp(refillContinueComp, nir.Type.Int, refillIdx, spec.boundVal, nir.Next.None)
+            buf.branch(
+              refillHasMore,
+              nir.Next.Label(refillBackedgeL, Nil),
+              routeToExitFrom(plan.header.id, spec.exitNext.id, refillExitArgs, id => refillByOrig(id))
+            )
+            buf.label(refillBackedgeL, Nil)
             buf.jump(nir.Next.Label(outerHeaderL, refillParams))
 
             val slowInsts = emitClonedLoopBlocks(

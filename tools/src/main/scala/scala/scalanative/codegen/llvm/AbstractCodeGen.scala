@@ -63,7 +63,8 @@ private[codegen] object AbstractCodeGen {
  */
 private[codegen] abstract class AbstractCodeGen(
     env: Map[nir.Global, nir.Defn],
-    defns: Seq[nir.Defn]
+    defns: Seq[nir.Defn],
+    availableExternallyDefns: Seq[nir.Defn.Define] = Nil
 )(implicit val meta: CodeGenMetadata)
     extends MetadataCodeGen {
   import meta.{config, platform}
@@ -139,6 +140,8 @@ private[codegen] abstract class AbstractCodeGen(
   private val generated = mutable.Set.empty[String]
   generated.sizeHint(1024)
   private val externSigMembers = mutable.Map.empty[nir.Sig, nir.Global.Member]
+
+  private var emittingAvailableExternally: Boolean = false
 
   // Globals defined by the file, in order
   private val definedGlobals = new ir.IntBuf(1024)
@@ -301,6 +304,16 @@ private[codegen] abstract class AbstractCodeGen(
       case defn: nir.Defn.Define => onDefn(defn)
       case _                     => ()
     }
+    if (availableExternallyDefns.nonEmpty) {
+      emittingAvailableExternally = true
+      suppressDebugMetadata = true
+      try {
+        availableExternallyDefns.foreach(onDefn)
+      } finally {
+        emittingAvailableExternally = false
+        suppressDebugMetadata = false
+      }
+    }
   }
 
   /** The definition to generate code for: lowers it if `defns` are not. */
@@ -364,9 +377,9 @@ private[codegen] abstract class AbstractCodeGen(
       case nir.Defn.Const(_, _, ty, _) =>
         variableDeclaration(n, mn, ty, isConst = true)
       case nir.Defn.Declare(attrs, _, sig) =>
-        functionDeclaration(mn, attrs, sig)
+        functionDeclaration(n, mn, attrs, sig)
       case nir.Defn.Define(attrs, _, sig, _, _) =>
-        functionDeclaration(mn, attrs, sig)
+        functionDeclaration(n, mn, attrs, sig)
       case _ => unreachable
     }
 
@@ -425,6 +438,7 @@ private[codegen] abstract class AbstractCodeGen(
     ir.GlobalAttrs(visibility = ir.Visibility.Hidden)
 
   private def functionDeclaration(
+      name: nir.Global,
       mn: String,
       attrs: nir.Attrs,
       sig: nir.Type.Function
@@ -433,7 +447,7 @@ private[codegen] abstract class AbstractCodeGen(
       mn,
       functionType(sig),
       helix.callingConvForSymbol(mn),
-      functionAttrs(mn, attrs, sig.ret, isDecl = true),
+      functionAttrs(mn, attrs, sig.ret, isDecl = true, name = name),
       ir.Value.None,
       ir.MetadataRef.None,
       if (helix.isImageLocalRuntimeSymbol(mn)) imageLocalAttrs
@@ -446,13 +460,18 @@ private[codegen] abstract class AbstractCodeGen(
       attrs: nir.Attrs,
       retty: nir.Type,
       isDecl: Boolean,
-      noAddressSanitize: Boolean = false
+      noAddressSanitize: Boolean = false,
+      name: nir.Global = nir.Global.None
   ): ir.AttributeListId = {
     val fn = mutable.ArrayBuffer.empty[ir.Attribute]
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
     // Called at most a few times when the instance is read in place
     val isColdModuleLoad = meta.usesInlineModuleLoads && mn.endsWith("G4load")
-    if ((isDecl && helix.isColdSlowPathSymbol(mn)) || isColdModuleLoad) {
+    val isColdOutlined =
+      platform.useHelixGCBarriers && HelixColdOutliner.isColdOutlinedName(name)
+    if ((isDecl && helix.isColdSlowPathSymbol(
+          mn
+        )) || isColdModuleLoad || isColdOutlined) {
       add(ir.AttributeKind.Cold)
     }
     if (isDecl && helix.isPureReadNoneSymbol(mn)) {
@@ -480,7 +499,11 @@ private[codegen] abstract class AbstractCodeGen(
           case nir.Attr.InlineHint   => add(ir.AttributeKind.InlineHint)
           case nir.Attr.NoInline     => add(ir.AttributeKind.NoInline)
           case nir.Attr.AlwaysInline => add(ir.AttributeKind.AlwaysInline)
-          case _                     => ()
+          case _
+              if !isDecl && platform.useHelixGCBarriers && config.optimize &&
+                meta.helixLoweringAnalysis.isCompactInlineCandidate(name) =>
+            add(ir.AttributeKind.InlineHint)
+          case _ => ()
         }
     }
     if (!isDecl) fn ++= definitionAttrs
@@ -1169,9 +1192,10 @@ private[codegen] abstract class AbstractCodeGen(
     val isDecl = insts.isEmpty
     val mn = mangled(name)
     val id = globalId(name.asInstanceOf[nir.Global.Member], mn)
+    val isAvailableExternally = !isDecl && emittingAvailableExternally
     val dllStorage =
       // Generate export modifier only for extern (C-ABI compliant) signatures
-      if (targetsWindows && !isDecl && attrs.isExtern) {
+      if (!isAvailableExternally && targetsWindows && !isDecl && attrs.isExtern) {
         val nir.Global.Member(_, sig) = name: @unchecked
         if (sig.isExtern) ir.DLLStorageClass.Export
         else ir.DLLStorageClass.Default
@@ -1193,7 +1217,8 @@ private[codegen] abstract class AbstractCodeGen(
             // ArrayClasses.classes, InternedStrings.literals on Mach-O/ELF).
             name == nir.Rt.LinkedClassesFind ||
               AbstractCodeGen.readsStaticListSection(insts) ||
-              (meta.sanitizesRelocatedFrames && StackMemoryEscapes(insts))
+              (meta.sanitizesRelocatedFrames && StackMemoryEscapes(insts)),
+          name = name
         ),
         // Only with landing pads, or the unwinder calls it in every frame;
         // under ThreadSanitizer on Unix, LLVM's TSan pass rewrites calls in
@@ -1210,6 +1235,9 @@ private[codegen] abstract class AbstractCodeGen(
         },
         ir.MetadataRef.None,
         ir.GlobalAttrs(
+          linkage =
+            if (isAvailableExternally) ir.Linkage.AvailableExternally
+            else ir.Linkage.External,
           visibility =
             if (!isDecl && isHidden(name)) ir.Visibility.Hidden
             else if (isDecl && helix.isImageLocalRuntimeSymbol(mn))
@@ -1245,9 +1273,10 @@ private[codegen] abstract class AbstractCodeGen(
         collectLocalVariables(insts, debugInfo)
         usesGCYieldTrap = useGCYieldPointTraps && hasGCYieldPoint(insts)
         implicit val cfg: CFG = CFG(insts)
+        if (platform.useHelixGCBarriers) helix.recordFunctionCFG(cfg)
         if (os.supportsCleanupLandingPads) cleanupPads = CleanupLandingPads(cfg)
         val subprogram =
-          if (generateLocalVariables && generateDebugMetadata)
+          if (!suppressDebugMetadata && generateLocalVariables && generateDebugMetadata)
             defnScopes.reserveSubprogram()
           else ir.MetadataRef.None
         try {
@@ -1262,7 +1291,7 @@ private[codegen] abstract class AbstractCodeGen(
             )
         }
         if (subprogram.isDefined) defnScopes.getDISubprogramScope
-        defnScopes.retainLocalVariables()
+        if (!suppressDebugMetadata) defnScopes.retainLocalVariables()
         functionBuilder.finish(subprogram)
 
         functionBuilder = null
@@ -1376,7 +1405,7 @@ private[codegen] abstract class AbstractCodeGen(
         n += 1
       }
     }
-    if (generateLocalVariables) {
+    if (generateLocalVariables && !suppressDebugMetadata) {
       lazy val scopeId =
         if (block.isEntry) nir.ScopeId.TopLevel
         else
@@ -1536,7 +1565,7 @@ private[codegen] abstract class AbstractCodeGen(
 
     case nir.Inst.If(cond, thenp, elsep) =>
       functionBuilder.condBr(value(cond), target(thenp), target(elsep))
-      helix.attachBranchWeights(functionBuilder, cond)
+      helix.attachBranchWeights(functionBuilder, cond, thenp, elsep)
       genDbgLine(inst.pos, currentScopeId)
 
     case nir.Inst.Switch(scrut, default, cases) =>

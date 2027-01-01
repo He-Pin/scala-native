@@ -255,6 +255,12 @@ private[scalanative] final class HelixCompressedLowering(
       val shifted = bin(nir.Bin.Shl, sizeTy, enc64, shiftVal, unwind)
       val heapDecBase = loadHeapDecBase()
       val staticDecBase = loadStaticDecBase()
+      // Add `shifted` to both startup-immutable bases BEFORE selecting so LLVM
+      // InstCombine never folds `select(isStatic, *pStatic, *pHeap)` into a
+      // serialized dependent load `*(select(isStatic, pStatic, pHeap))` on the
+      // critical path, and `add` runs in parallel with `enc >= StaticTag`.
+      val heapAddr = bin(nir.Bin.Iadd, sizeTy, heapDecBase, shifted, unwind)
+      val staticAddr = bin(nir.Bin.Iadd, sizeTy, staticDecBase, shifted, unwind)
       val isStatic = comp(
         nir.Comp.Uge,
         nir.Type.Int,
@@ -263,10 +269,9 @@ private[scalanative] final class HelixCompressedLowering(
         unwind
       )
       val staticMask = conv(nir.Conv.Sext, sizeTy, isStatic, unwind)
-      val baseDiff = bin(nir.Bin.Xor, sizeTy, heapDecBase, staticDecBase, unwind)
-      val maskedDiff = bin(nir.Bin.And, sizeTy, baseDiff, staticMask, unwind)
-      val base = bin(nir.Bin.Xor, sizeTy, heapDecBase, maskedDiff, unwind)
-      val decodedAddr = bin(nir.Bin.Iadd, sizeTy, base, shifted, unwind)
+      val addrDiff = bin(nir.Bin.Xor, sizeTy, heapAddr, staticAddr, unwind)
+      val maskedDiff = bin(nir.Bin.And, sizeTy, addrDiff, staticMask, unwind)
+      val decodedAddr = bin(nir.Bin.Xor, sizeTy, heapAddr, maskedDiff, unwind)
       val finalAddr =
         if (knownNonNull) decodedAddr
         else {

@@ -43,7 +43,15 @@ private[llvm] final class HelixLLVMCodeGen(
     if (useBarriers) new ir.LongIntMap(32) else null
   private val flagLoadIds: ir.LongIntMap =
     if (useBarriers) new ir.LongIntMap(32) else null
+  private val csetTableFieldPtrIds: ir.LongIntMap =
+    if (useBarriers) new ir.LongIntMap(16) else null
+  private val csetTablePtrIds: ir.LongIntMap =
+    if (useBarriers) new ir.LongIntMap(16) else null
   private val unlikelyCondIds: ir.LongIntMap =
+    if (useBarriers) new ir.LongIntMap(32) else null
+  private val coldBlockIds: ir.LongIntMap =
+    if (useBarriers) new ir.LongIntMap(32) else null
+  private val evacBranchBlockIds: ir.LongIntMap =
     if (useBarriers) new ir.LongIntMap(32) else null
 
   // An array's length (`ArrayHeader.LengthIdx`) is written once before the
@@ -64,6 +72,8 @@ private[llvm] final class HelixLLVMCodeGen(
 
   private var invariantLoadNode = ir.MetadataRef.None
   private var unlikelyBranchWeightsNode = ir.MetadataRef.None
+  private var likelyBranchWeightsNode = ir.MetadataRef.None
+  private var unlikelyNullBranchWeightsNode = ir.MetadataRef.None
 
   private lazy val gcCompilerFenceType =
     types.function(types.void, ir.TypeIds.empty, varargs = false)
@@ -289,8 +299,22 @@ private[llvm] final class HelixLLVMCodeGen(
         // staticDecodeBase, csetTable) are startup-immutable. Fields 9..10
         // (cardTable, cardTableBias) are STW-swapped by the double card table
         // and MUST NOT be marked `!invariant.load` across safepoints.
-        else if (fieldIdx >= 3 && fieldIdx <= 8)
+        else if (fieldIdx >= 3 && fieldIdx <= 8) {
           invariantPtrIds(n.id) = 1
+          if (fieldIdx == 8) csetTableFieldPtrIds(n.id) = 1
+        }
+      case nir.Inst.Let(
+            n,
+            nir.Op.Load(nir.Type.Ptr, nir.Val.Local(ptrId, _), _, _),
+            _
+          ) if csetTableFieldPtrIds.get(ptrId.id) != ir.LongIntMap.Absent =>
+        csetTablePtrIds(n.id) = 1
+      case nir.Inst.Let(
+            n,
+            nir.Op.Elem(nir.Type.Byte, nir.Val.Local(tblId, _), Seq(_)),
+            _
+          ) if csetTablePtrIds.get(tblId.id) != ir.LongIntMap.Absent =>
+        flagPtrIds(n.id) = 1
       case nir.Inst.Let(
             n,
             nir.Op.Elem(
@@ -371,12 +395,120 @@ private[llvm] final class HelixLLVMCodeGen(
     }
   }
 
+  def recordFunctionCFG(cfg: nir.ControlFlow.Graph): Unit = {
+    if (!useBarriers) return
+    val useInlineMods = meta.usesInlineModuleLoads
+    // Propagate `unlikelyCondIds` through `Bool` block parameters (e.g.
+    // `cachedIsEvac` PHI merged across an inline `Op.Module` load) so
+    // downstream `evacActive != 0` branches keep `!prof (1, 2000)`.
+    var phiChanged = true
+    while (phiChanged) {
+      phiChanged = false
+      cfg.all.foreach { blk =>
+        if (blk.params.nonEmpty && blk.inEdges.nonEmpty) {
+          var pIdx = 0
+          while (pIdx < blk.params.size) {
+            val param = blk.params(pIdx)
+            if (param.ty == nir.Type.Bool &&
+                unlikelyCondIds.get(param.id.id) == ir.LongIntMap.Absent) {
+              var hasNormal = false
+              var allUnlikely = true
+              blk.inEdges.foreach { e =>
+                if (!e.next.isInstanceOf[nir.Next.Unwind]) {
+                  hasNormal = true
+                  e.next match {
+                    case nir.Next.Label(_, args) if pIdx < args.size =>
+                      args(pIdx) match {
+                        case nir.Val.Local(aid, _)
+                            if unlikelyCondIds.get(
+                              aid.id
+                            ) != ir.LongIntMap.Absent =>
+                          ()
+                        case _ => allUnlikely = false
+                      }
+                    case _ => allUnlikely = false
+                  }
+                }
+              }
+              if (hasNormal && allUnlikely) {
+                unlikelyCondIds(param.id.id) = 1
+                phiChanged = true
+              }
+            }
+            pIdx += 1
+          }
+        }
+      }
+    }
+    val work =
+      new scala.collection.mutable.ArrayBuffer[nir.ControlFlow.Block](16)
+    cfg.all.foreach { blk =>
+      val insts = blk.insts
+      if (insts.nonEmpty) {
+        val last = insts.last
+        last match {
+          case nir.Inst.If(nir.Val.Local(cId, _), _, _)
+              if unlikelyCondIds.get(cId.id) != ir.LongIntMap.Absent =>
+            evacBranchBlockIds(blk.id.id) = 1
+          case _ => ()
+        }
+        val isSeedCold = (last match {
+          case _: nir.Inst.Throw | _: nir.Inst.Unreachable => true
+          case _                                           => false
+        }) || insts.exists {
+          case nir.Inst.Let(_, nir.Op.Call(ty, ptr, _), _) =>
+            ty.ret == nir.Type.Nothing || (ptr match {
+              case nir.Val.Global(m: nir.Global.Member, _) =>
+                (useInlineMods && m.sig == HelixLLVMCodeGen.ModuleLoadSig) ||
+                  HelixColdOutliner.isColdOutlinedName(m)
+              case _ => false
+            })
+          case _ => false
+        }
+        if (isSeedCold) {
+          coldBlockIds(blk.id.id) = 1
+          work += blk
+        }
+      }
+    }
+    var wi = 0
+    while (wi < work.length) {
+      val blk = work(wi)
+      wi += 1
+      blk.inEdges.foreach { edge =>
+        if (!edge.next.isInstanceOf[nir.Next.Unwind]) {
+          val pred = edge.from
+          if (coldBlockIds.get(pred.id.id) == ir.LongIntMap.Absent) {
+            var hasNormal = false
+            var allCold = true
+            pred.outEdges.foreach { oe =>
+              if (!oe.next.isInstanceOf[nir.Next.Unwind]) {
+                hasNormal = true
+                if (coldBlockIds.get(oe.to.id.id) == ir.LongIntMap.Absent) {
+                  allCold = false
+                }
+              }
+            }
+            if (hasNormal && allCold) {
+              coldBlockIds(pred.id.id) = 1
+              work += pred
+            }
+          }
+        }
+      }
+    }
+  }
+
   def clearFunction(): Unit = {
     if (!useBarriers) return
     flagPtrIds.clear()
     invariantPtrIds.clear()
     flagLoadIds.clear()
+    csetTableFieldPtrIds.clear()
+    csetTablePtrIds.clear()
     unlikelyCondIds.clear()
+    coldBlockIds.clear()
+    evacBranchBlockIds.clear()
   }
 
   def attachUnlikelyBranchWeights(fb: ir.FunctionBuilder): Unit = {
@@ -395,13 +527,72 @@ private[llvm] final class HelixLLVMCodeGen(
     fb.attach(ir.MetadataKind.Prof, unlikelyBranchWeightsNode)
   }
 
-  def attachBranchWeights(fb: ir.FunctionBuilder, cond: nir.Val): Unit = {
+  private def attachLikelyBranchWeights(fb: ir.FunctionBuilder): Unit = {
+    if (likelyBranchWeightsNode.isNone) {
+      likelyBranchWeightsNode = moduleBuilder.metadata.tuple(
+        moduleBuilder.metadata.str("branch_weights"),
+        moduleBuilder.metadata.value(
+          ir.Value.const(constants.int(types.i32, 2000L))
+        ),
+        moduleBuilder.metadata.value(
+          ir.Value.const(constants.int(types.i32, 1L))
+        )
+      )
+    }
+    fb.attach(ir.MetadataKind.Prof, likelyBranchWeightsNode)
+  }
+
+  private def attachUnlikelyNullBranchWeights(fb: ir.FunctionBuilder): Unit = {
+    if (unlikelyNullBranchWeightsNode.isNone) {
+      unlikelyNullBranchWeightsNode = moduleBuilder.metadata.tuple(
+        moduleBuilder.metadata.str("branch_weights"),
+        moduleBuilder.metadata.value(
+          ir.Value.const(constants.int(types.i32, 1L))
+        ),
+        moduleBuilder.metadata.value(
+          ir.Value.const(constants.int(types.i32, 15L))
+        )
+      )
+    }
+    fb.attach(ir.MetadataKind.Prof, unlikelyNullBranchWeightsNode)
+  }
+
+  private def nextBlockId(next: nir.Next): Long = next match {
+    case nir.Next.Label(id, _) => id.id
+    case _                     => -1L
+  }
+
+  def attachBranchWeights(
+      fb: ir.FunctionBuilder,
+      cond: nir.Val,
+      thenp: nir.Next,
+      elsep: nir.Next
+  ): Unit = {
     if (!useBarriers) return
     cond match {
       case nir.Val.Local(id, _)
           if unlikelyCondIds.get(id.id) != ir.LongIntMap.Absent =>
         attachUnlikelyBranchWeights(fb)
-      case _ => ()
+      case _ =>
+        val thenId = nextBlockId(thenp)
+        val elseId = nextBlockId(elsep)
+        val thenCold =
+          thenId >= 0L && coldBlockIds.get(thenId) != ir.LongIntMap.Absent
+        val elseCold =
+          elseId >= 0L && coldBlockIds.get(elseId) != ir.LongIntMap.Absent
+        if (thenCold && !elseCold) {
+          attachUnlikelyBranchWeights(fb)
+        } else if (elseCold && !thenCold) {
+          attachLikelyBranchWeights(fb)
+        } else if (elseId >= 0L &&
+            evacBranchBlockIds.get(elseId) != ir.LongIntMap.Absent &&
+            (thenId < 0L ||
+            evacBranchBlockIds.get(thenId) == ir.LongIntMap.Absent)) {
+          // Pre-decode `enc == 0` guard feeding a `nonNullL` LVB diamond:
+          // bias fallthrough toward `nonNullL -> doneL` so LLVM places the cold
+          // `load_barrier` call out-of-line instead of inline in the hot body.
+          attachUnlikelyNullBranchWeights(fb)
+        }
     }
   }
 
@@ -483,6 +674,7 @@ private[llvm] final class HelixLLVMCodeGen(
 }
 
 private[scalanative] object HelixLLVMCodeGen {
+  private[llvm] val ModuleLoadSig: nir.Sig = nir.Sig.Generated("load")
 
   /** `GC_HELIX_INVARIANT_ARRAY_LENGTH` is on unless set to `0` or `false`. */
   def invariantArrayLengthEnabled(env: String => Option[String]): Boolean =

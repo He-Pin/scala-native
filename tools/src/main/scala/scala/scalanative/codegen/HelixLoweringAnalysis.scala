@@ -41,8 +41,20 @@ private[scalanative] final class HelixLoweringAnalysis(
     val definitelyNonNullFields: Set[nir.Global.Member],
     val heapOnlyFields: Set[nir.Global.Member],
     val nonEscapingBoxedPtrRetMethods: Set[nir.Global],
-    val offHeapRawPtrEscapingClasses: Set[nir.Global]
+    val offHeapRawPtrEscapingClasses: Set[nir.Global],
+    val entryYieldElidedMethods: Set[nir.Global],
+    val compactInlineCandidates: Set[nir.Global],
+    val leafFastCallees: Set[nir.Global]
 ) {
+  def canElideEntryYieldPoint(method: nir.Global): Boolean =
+    entryYieldElidedMethods.contains(method)
+
+  def isCompactInlineCandidate(method: nir.Global): Boolean =
+    compactInlineCandidates.contains(method)
+
+  def isLeafFastCallee(method: nir.Global): Boolean =
+    isSafepointFreeCallee(method) || leafFastCallees.contains(method)
+
   def isDefinitelyNonNullField(field: nir.Global.Member): Boolean =
     definitelyNonNullFields.contains(field)
 
@@ -173,7 +185,10 @@ private[scalanative] object HelixLoweringAnalysis {
     definitelyNonNullFields = Set.empty,
     heapOnlyFields = Set.empty,
     nonEscapingBoxedPtrRetMethods = Set.empty,
-    offHeapRawPtrEscapingClasses = Set.empty
+    offHeapRawPtrEscapingClasses = Set.empty,
+    entryYieldElidedMethods = Set.empty,
+    compactInlineCandidates = Set.empty,
+    leafFastCallees = Set.empty
   )
 
   def allocCallFreshness(
@@ -414,22 +429,234 @@ private[scalanative] object HelixLoweringAnalysis {
         }
       }
     }
+    // Closed-world escape audit for static `java.lang.String` backing arrays
+    // (`__sn_strings` ByteArray/CharArray stored strictly in the wide 64-bit
+    // field `java.lang.String.value`). Only when a `String.value` load can
+    // escape into a compressed `Array[Byte]` or `Array[Char]` slot (e.g.
+    // `CharBuffer.wrap(utf16Chars)` in `String.getBytes(Charset)`) do we need
+    // to pollute `ByteArray` or `CharArray` in `mayBeNonHeap`. Proving
+    // non-escape lets every compressed `Array[Byte]` field/array load use
+    // branchless 1-instruction `decodeHeapOnly` instead of 8-instruction
+    // `decodeHeapOrStatic`.
+    val (staticStringByteArrEscapes, staticStringCharArrEscapes) = {
+      val byteArrTyName = Lower.ByteArrayName
+      val charArrTyName = Lower.CharArrayName
+      val stringCompanion = nir.Global.Top("java.lang.String$")
+      val bulkOpsCompanion = nir.Global.Top("java.lang.BulkOps$")
+      val runtimeArrayCompanion = nir.Global.Top("scala.scalanative.runtime.Array$")
+      val systemCompanion = nir.Global.Top("java.lang.System$")
+      val characterCompanion = nir.Global.Top("java.lang.Character$")
+
+      var byteEsc = false
+      var charEsc = false
+
+      def isByteArrType(ty: nir.Type): Boolean = ty match {
+        case nir.Type.Array(nir.Type.Byte, _) => true
+        case nir.Type.Ref(n, _, _)            => n == byteArrTyName
+        case _                                => false
+      }
+      def isCharArrType(ty: nir.Type): Boolean = ty match {
+        case nir.Type.Array(nir.Type.Char, _) => true
+        case nir.Type.Ref(n, _, _)            => n == charArrTyName
+        case _                                => false
+      }
+      @scala.annotation.tailrec
+      def methodNameOf(sig: nir.Sig): String = sig.unmangled match {
+        case nir.Sig.Method(n, _, _)  => n
+        case nir.Sig.Ctor(_)          => "<init>"
+        case nir.Sig.Duplicate(of, _) => methodNameOf(of)
+        case _                        => ""
+      }
+      def isSafeStringBackingCallee(callee: nir.Global, argIdx: Int): Boolean =
+        callee match {
+          case nir.Global.Member(owner, sig) =>
+            val mName = methodNameOf(sig)
+            if (owner == runtimeArrayCompanion &&
+                (mName == "unsafeElemRawPtr" || (mName == "copy" && argIdx == 1))) {
+              true
+            } else if (owner == systemCompanion && mName == "arraycopy" && argIdx == 1) {
+              true
+            } else if (owner == bulkOpsCompanion) {
+              true
+            } else if (owner == characterCompanion &&
+                (mName == "codePointAt" || mName == "codePointBefore" ||
+                mName == "codePointCount" || mName == "offsetByCodePoints")) {
+              true
+            } else if (owner == stringCompanion &&
+                (mName == "wrap" || mName == "copyRaw" || mName == "latin1Copy" ||
+                mName == "narrowChars" || mName == "inflate" || mName == "isLatin1")) {
+              true
+            } else if (owner == nir.Rt.StringName &&
+                (mName == "<init>" || mName == "init")) {
+              true
+            } else {
+              externName(callee).exists { nm =>
+                nm == "memcpy" || nm == "memmove" || nm == "memcmp" || nm == "memchr" ||
+                nm.startsWith("llvm.memcpy.") || nm.startsWith("llvm.memmove.")
+              }
+            }
+          case _ => false
+        }
+
+      // First fail-closed check: any address-of `String.value` or non-String
+      // `String.value` escape in any reachable method.
+      val defnsWithStringValLoad = mutable.ArrayBuffer.empty[nir.Defn.Define]
+      meta.analysis.defns.foreach {
+        case d: nir.Defn.Define if !byteEsc || !charEsc =>
+          var hasValLoad = false
+          d.insts.foreach {
+            case nir.Inst.Let(_, nir.Op.Field(_, fname), _) if fname == nir.Rt.StringValueName =>
+              byteEsc = true
+              charEsc = true
+            case nir.Inst.Let(_, nir.Op.Fieldload(_, _, fname), _) if fname == nir.Rt.StringValueName =>
+              hasValLoad = true
+            case _ => ()
+          }
+          if (hasValLoad) defnsWithStringValLoad += d
+        case _ => ()
+      }
+
+      defnsWithStringValLoad.foreach { d =>
+        if (!byteEsc || !charEsc) {
+          val taintB = mutable.Set.empty[Long]
+          val taintC = mutable.Set.empty[Long]
+          val labelParams = mutable.Map.empty[nir.Local, Seq[nir.Val.Local]]
+          d.insts.foreach {
+            case nir.Inst.Label(id, ps)                                                                => labelParams(id) = ps
+            case nir.Inst.Let(id, nir.Op.Fieldload(_, _, fname), _) if fname == nir.Rt.StringValueName =>
+              taintB += id.id
+              taintC += id.id
+            case _ => ()
+          }
+          def valB(v: nir.Val): Boolean = v match {
+            case nir.Val.Local(id, _) => taintB.contains(id.id)
+            case _                    => false
+          }
+          def valC(v: nir.Val): Boolean = v match {
+            case nir.Val.Local(id, _) => taintC.contains(id.id)
+            case _                    => false
+          }
+          def propNext(nxt: nir.Next): Boolean = nxt match {
+            case nir.Next.Label(lbl, args) =>
+              var ch = false
+              labelParams.get(lbl).foreach { ps =>
+                var i = 0
+                val lim = math.min(args.length, ps.length)
+                while (i < lim) {
+                  val a = args(i)
+                  val pid = ps(i).id.id
+                  val pTy = ps(i).ty
+                  if (valB(a) && !isCharArrType(pTy) && taintB.add(pid)) ch = true
+                  if (valC(a) && !isByteArrType(pTy) && taintC.add(pid)) ch = true
+                  i += 1
+                }
+              }
+              ch
+            case nir.Next.Case(_, inner)   => propNext(inner)
+            case nir.Next.Unwind(_, inner) => propNext(inner)
+            case _                         => false
+          }
+          var changed = true
+          var round = 0
+          while (changed && round < 64) {
+            changed = false
+            d.insts.foreach {
+              case nir.Inst.Let(id, op, unwind) =>
+                op match {
+                  case nir.Op.Copy(v) =>
+                    if (valB(v) && taintB.add(id.id)) changed = true
+                    if (valC(v) && taintC.add(id.id)) changed = true
+                  case nir.Op.Conv(nir.Conv.Bitcast, dstTy, v) =>
+                    if (valB(v) && !isCharArrType(dstTy) && taintB.add(id.id)) changed = true
+                    if (valC(v) && !isByteArrType(dstTy) && taintC.add(id.id)) changed = true
+                  case nir.Op.As(dstTy, v) =>
+                    if (valB(v) && !isCharArrType(dstTy) && taintB.add(id.id)) changed = true
+                    if (valC(v) && !isByteArrType(dstTy) && taintC.add(id.id)) changed = true
+                  case _ => ()
+                }
+                if (unwind != nir.Next.None && propNext(unwind)) changed = true
+              case nir.Inst.Jump(n)           => if (propNext(n)) changed = true
+              case nir.Inst.If(_, t, f)       => if (propNext(t) || propNext(f)) changed = true
+              case nir.Inst.Switch(_, df, cs) =>
+                if (propNext(df)) changed = true
+                cs.foreach(c => if (propNext(c)) changed = true)
+              case nir.Inst.Throw(_, u) => if (propNext(u)) changed = true
+              case _                    => ()
+            }
+            round += 1
+          }
+          if (changed) {
+            // Fail closed if taint fixpoint did not converge within the bound.
+            byteEsc = true
+            charEsc = true
+          }
+          def markEscape(v: nir.Val): Unit = {
+            if (valB(v)) byteEsc = true
+            if (valC(v)) charEsc = true
+          }
+          d.insts.foreach {
+            case nir.Inst.Ret(v)        => markEscape(v)
+            case nir.Inst.Throw(v, _)   => markEscape(v)
+            case nir.Inst.Let(_, op, _) =>
+              op match {
+                case nir.Op.Fieldstore(_, _, fname, v) =>
+                  if (fname != nir.Rt.StringValueName) markEscape(v)
+                case nir.Op.Arraystore(_, _, _, v) =>
+                  markEscape(v)
+                case nir.Op.Store(_, _, v, _, _) =>
+                  markEscape(v)
+                case nir.Op.Varstore(_, v) =>
+                  markEscape(v)
+                case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+                  var i = 0
+                  while (i < args.length) {
+                    val a = args(i)
+                    if ((valB(a) || valC(a)) && !isSafeStringBackingCallee(callee, i)) {
+                      markEscape(a)
+                    }
+                    i += 1
+                  }
+                case nir.Op.Call(_, _, args) =>
+                  args.foreach(markEscape)
+                case _: nir.Op.Copy | _: nir.Op.As | _: nir.Op.Is | _: nir.Op.Comp | _: nir.Op.Arrayload | _: nir.Op.Arraylength | _: nir.Op.Elem |
+                    _: nir.Op.Fieldload | _: nir.Op.Field | _: nir.Op.Method | _: nir.Op.Dynmethod =>
+                  ()
+                case nir.Op.Conv(nir.Conv.Bitcast, _, _) =>
+                  ()
+                case other =>
+                  val tr = new nir.Traverse {
+                    override def onVal(v: nir.Val): Unit = {
+                      markEscape(v)
+                      super.onVal(v)
+                    }
+                  }
+                  tr.onOp(other)
+              }
+            case _ => ()
+          }
+        }
+      }
+      (byteEsc, charEsc)
+    }
+
     // Static constant modules, java.lang.Class RTTIs, and static string
     // literals reside outside the GC heap. Static ByteArray/CharArray backing
-    // arrays of string literals also live in `__sn_strings`, so mark them in
-    // `mayBeNonHeap` (for compressed-ref decode/encode) without polluting
-    // `nonHeap` (they have no mutable reference fields). Runtime-initialized
-    // modules (`!cls.isConstantModule`) are allocated in the GC heap via
-    // `scalanative_GC_helix_alloc_immortal` (unless explicitly zone-allocated
-    // below), so writes to their own `var` fields safely use the branchless
-    // 2-instruction `cardTableBias` fast path.
+    // arrays of string literals live in `__sn_strings`, so mark them in
+    // `mayBeNonHeap` ONLY if `java.lang.String.value` can escape to compressed
+    // array slots (otherwise they stay strictly inside the wide 64-bit
+    // `String.value` field). Runtime-initialized modules (`!cls.isConstantModule`)
+    // are allocated in the GC heap via `scalanative_GC_helix_alloc_immortal`
+    // (unless explicitly zone-allocated below), so writes to their own `var`
+    // fields safely use the branchless 2-instruction `cardTableBias` fast path.
     meta.analysis.infos.values.foreach {
       case cls: Class
           if (cls.isModule && cls.isConstantModule) ||
             cls.name == nir.Rt.ClassName ||
             cls.name == nir.Rt.StringName =>
         markNonHeapWithAncestors(cls)
-      case cls: Class if cls.name == Lower.ByteArrayName || cls.name == Lower.CharArrayName =>
+      case cls: Class if cls.name == Lower.ByteArrayName && staticStringByteArrEscapes =>
+        markMayBeNonHeap(cls)
+      case cls: Class if cls.name == Lower.CharArrayName && staticStringCharArrEscapes =>
         markMayBeNonHeap(cls)
       case _ => ()
     }
@@ -3167,6 +3394,427 @@ private[scalanative] object HelixLoweringAnalysis {
       }
     }
 
+    // Closed-world acyclic entry-yieldpoint elision:
+    // Eliding the entry block GC poll (while preserving ALL real CFG loop
+    // backedge yieldpoints) unblocks LLVM `ShrinkWrap` on hot guard helpers
+    // (avoiding callee-saved register spills on fast paths) and reduces LLVM
+    // `InlineCost` penalty.
+    //
+    // Soundness / bounded-TTSP proof:
+    //   `entryYieldElided` is partitioned into three strictly decreasing ranks
+    //   (`rank0`, `rank1`, `rank2`) where every eligible method has
+    //   `insts.length <= 256`, no unknown function-pointer or `Dynmethod` call,
+    //   and no unknown C extern callback:
+    //   - `rank0`: calls only `safepointFree` methods or non-callback externs.
+    //   - `rank1`: calls only `safepointFree`, non-callback externs, or `rank0`.
+    //   - `rank2`: independent set whose remaining non-`rank0`/`rank1` Scala
+    //     callees all belong to `defaultYieldSet \ entryYieldElided` (locked in
+    //     `mustKeepEntryYield` so they emit an entry yieldpoint).
+    //   Any call-graph cycle cannot stay inside `safepointFree ∪ rank0 ∪ rank1 ∪ rank2`
+    //   because ranks strictly decrease and `safepointFree` is acyclic.
+    val entryYieldElided = mutable.Set.empty[nir.Global]
+    locally {
+      val allDefnsByName = mutable.Map.empty[nir.Global, nir.Defn.Define]
+      val defaultYieldSet = mutable.Set.empty[nir.Global]
+      meta.analysis.defns.foreach {
+        case d: nir.Defn.Define =>
+          allDefnsByName(d.name) = d
+          if (shouldGenerateGCYieldPoints(d)) {
+            defaultYieldSet += d.name
+          }
+        case _ => ()
+      }
+      val neverElide: Set[nir.Global] = Set(
+        Lower.throwNullPointer,
+        Lower.throwOutOfBounds,
+        Lower.throwClassCast,
+        Lower.throwDivisionByZero,
+        Lower.throwUndefined,
+        Lower.throwNoSuchMethod
+      )
+      def isNonCallbackEntryYieldExtern(callee: nir.Global): Boolean =
+        externName(callee).exists { nm =>
+          nm.startsWith("scalanative_GC_") ||
+          nm.startsWith("scalanative_atomic_") ||
+          nm.startsWith("llvm.") ||
+          nm == "memcpy" || nm == "memmove" || nm == "memset" ||
+          nm == "memcmp" || nm == "memchr" || nm == "strlen" ||
+          nm == "scalanative_throw" ||
+          nm == "scalanative_dyndispatch" ||
+          nm == "scalanative_itable_find" ||
+          nm == "scalanative_Exception_onCatch" ||
+          nm == "scalanative_StackOverflowGuards_check"
+        }
+      def resolveVirtualTargets(
+          recvTy: nir.Type,
+          sig: nir.Sig
+      ): Option[Seq[nir.Global]] = recvTy match {
+        case nir.Type.Ref(name, exact, _) =>
+          if (exact) {
+            meta.analysis.infos.get(name) match {
+              case Some(cls: Class) =>
+                Some(cls.resolve(sig).toSeq)
+              case _ => None
+            }
+          } else if (name == nir.Rt.Object.name) {
+            None
+          } else {
+            meta.analysis.infos.get(name) match {
+              case Some(cls: Class) =>
+                if (cls.hasRuntimeSubclasses) None
+                else {
+                  val targets = mutable.Set.empty[nir.Global]
+                  if (cls.allocated || cls.isSyntheticArray) {
+                    cls.resolve(sig).foreach(targets += _)
+                  }
+                  var ok = true
+                  val subIt = cls.subclasses.iterator
+                  while (subIt.hasNext && ok) {
+                    val sub = subIt.next()
+                    if (sub.hasRuntimeSubclasses) ok = false
+                    else if (sub.allocated || sub.isSyntheticArray) {
+                      sub.resolve(sig).foreach(targets += _)
+                      if (targets.size > 256) ok = false
+                    }
+                  }
+                  if (ok) Some(targets.toSeq) else None
+                }
+              case Some(trt: Trait) =>
+                val targets = mutable.Set.empty[nir.Global]
+                var ok = true
+                val impIt = trt.implementors.iterator
+                while (impIt.hasNext && ok) {
+                  val sub = impIt.next()
+                  if (sub.hasRuntimeSubclasses) ok = false
+                  else if (sub.allocated || sub.isSyntheticArray) {
+                    sub.resolve(sig).foreach(targets += _)
+                    if (targets.size > 32) ok = false
+                  }
+                }
+                if (ok) Some(targets.toSeq) else None
+              case _ => None
+            }
+          }
+        case _ => None
+      }
+
+      val eligible = mutable.ArrayBuffer.empty[(nir.Defn.Define, Set[nir.Global])]
+      meta.analysis.defns.foreach {
+        case d: nir.Defn.Define
+            if d.insts.nonEmpty &&
+              d.insts.length <= 256 &&
+              !d.attrs.isExtern &&
+              !d.attrs.isStub &&
+              !neverElide.contains(d.name) &&
+              defaultYieldSet.contains(d.name) &&
+              !ExternalThreadEntry.shouldGuard(d) &&
+              !shouldGenerateStackOverflowChecks(d) &&
+              !meta.analysis.references.isSelfRecursive(d.name) =>
+          val methodPtrTargets = mutable.LongMap.empty[Seq[nir.Global]]
+          var ok = true
+          // Pass 1: resolve virtual method pointers and copy/bitcast aliases.
+          d.insts.foreach {
+            case nir.Inst.Let(id, nir.Op.Method(recv, sig), _) if ok =>
+              resolveVirtualTargets(recv.ty, sig) match {
+                case Some(ts) => methodPtrTargets(id.id) = ts
+                case None     => ok = false
+              }
+            case nir.Inst.Let(_, _: nir.Op.Dynmethod, _) =>
+              ok = false
+            case _ => ()
+          }
+          if (ok && methodPtrTargets.nonEmpty) {
+            var ch = true
+            while (ch) {
+              ch = false
+              d.insts.foreach {
+                case nir.Inst.Let(id, nir.Op.Copy(nir.Val.Local(src, _)), _)
+                    if !methodPtrTargets.contains(id.id) &&
+                      methodPtrTargets.contains(src.id) =>
+                  methodPtrTargets(id.id) = methodPtrTargets(src.id)
+                  ch = true
+                case nir.Inst.Let(
+                      id,
+                      nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(src, _)),
+                      _
+                    )
+                    if !methodPtrTargets.contains(id.id) &&
+                      methodPtrTargets.contains(src.id) =>
+                  methodPtrTargets(id.id) = methodPtrTargets(src.id)
+                  ch = true
+                case _ => ()
+              }
+            }
+          }
+          val callees = mutable.Set.empty[nir.Global]
+          def recordScalaCallee(target: nir.Global): Unit = {
+            if (target == d.name) {
+              ok = false
+            } else if (isSafepointFreeIntrinsic(target) ||
+                safepointFree.contains(target) ||
+                isNonCallbackEntryYieldExtern(target)) {
+              ()
+            } else if (defaultYieldSet.contains(target)) {
+              callees += target
+            } else {
+              ok = false
+            }
+          }
+          def recordModuleInit(clsName: nir.Global): Unit =
+            meta.analysis.infos.get(clsName) match {
+              case Some(cls: Class) if cls.isConstantModule => ()
+              case Some(cls: Class)                         =>
+                val ctor = cls.name.member(nir.Sig.Ctor(Nil))
+                recordScalaCallee(ctor)
+              case _ => ok = false
+            }
+          val it = d.insts.iterator
+          while (it.hasNext && ok) {
+            it.next() match {
+              case nir.Inst.Let(_, op, _) =>
+                op match {
+                  case nir.Op.Call(_, nir.Val.Global(callee, _), _) =>
+                    recordScalaCallee(callee)
+                  case nir.Op.Call(_, nir.Val.Local(fnId, _), _) =>
+                    methodPtrTargets.get(fnId.id) match {
+                      case Some(targets) => targets.foreach(recordScalaCallee)
+                      case None          => ok = false
+                    }
+                  case nir.Op.Call(_, _, _) =>
+                    ok = false
+                  case nir.Op.Module(clsName) =>
+                    recordModuleInit(clsName)
+                  case op @ (_: nir.Op.Is | _: nir.Op.As) if !isSafepointFreeIsOrAs(op) =>
+                    recordScalaCallee(Lower.isAssignableFrom)
+                  case nir.Op.Arraystore(ty, _, _, _) if isHelixReferenceType(ty) =>
+                    if (allDefnsByName.contains(Lower.isAssignableFrom)) {
+                      recordScalaCallee(Lower.isAssignableFrom)
+                    }
+                  case nir.Op.Box(bty, _) =>
+                    Lower.BoxTo.get(bty) match {
+                      case Some(h) => recordScalaCallee(h)
+                      case None    => ok = false
+                    }
+                  case nir.Op.Unbox(bty, _) =>
+                    Lower.UnboxTo.get(bty) match {
+                      case Some(h) => recordScalaCallee(h)
+                      case None    => ok = false
+                    }
+                  case nir.Op.Arrayalloc(ty, init, zoneOpt) =>
+                    val (primMap, objFallback, typedHelper) =
+                      if (init.isInstanceOf[nir.Val.ArrayValue]) {
+                        (Lower.arraySnapshot, Lower.arraySnapshot(nir.Rt.Object), Lower.typedArraySnapshot)
+                      } else if (zoneOpt.isDefined) {
+                        (Lower.arrayZoneAlloc, Lower.arrayZoneAlloc(nir.Rt.Object), Lower.typedArrayZoneAlloc)
+                      } else {
+                        (Lower.arrayHeapAlloc, Lower.arrayHeapAlloc(nir.Rt.Object), Lower.typedArrayHeapAlloc)
+                      }
+                    primMap.get(ty) match {
+                      case Some(helper) =>
+                        recordModuleInit(helper.owner)
+                        recordScalaCallee(helper)
+                      case None =>
+                        if (allDefnsByName.contains(objFallback)) {
+                          recordModuleInit(objFallback.owner)
+                          recordScalaCallee(objFallback)
+                        }
+                        if (allDefnsByName.contains(typedHelper)) {
+                          recordModuleInit(typedHelper.owner)
+                          recordScalaCallee(typedHelper)
+                        }
+                    }
+                  case _ => ()
+                }
+              case _ => ()
+            }
+          }
+          if (ok) {
+            eligible += ((d, callees.toSet))
+          }
+        case _ => ()
+      }
+
+      // Bottom-up acyclic rank assignment (`rank 0..3`, max elided chain = 4):
+      // Any callee `c` not in `eligibleNames` belongs to
+      // `defaultYieldSet \ eligibleNames` (e.g. `neverElide` throw helpers,
+      // large methods, or recursive methods) and is permanently guaranteed to
+      // emit an entry yieldpoint, so it does not block lower ranks.
+      val eligibleNames: Set[nir.Global] = eligible.iterator.map(_._1.name: nir.Global).toSet
+      val ranked = mutable.Set.empty[nir.Global]
+      var rankRound = 0
+      while (rankRound < 4) {
+        val addedThisRound = mutable.ArrayBuffer.empty[nir.Global]
+        eligible.foreach {
+          case (d, cs)
+              if !ranked.contains(d.name) &&
+                cs.forall(c => !eligibleNames.contains(c) || ranked.contains(c)) =>
+            addedThisRound += d.name
+          case _ => ()
+        }
+        if (addedThisRound.isEmpty) {
+          rankRound = 4
+        } else {
+          addedThisRound.foreach { g =>
+            ranked += g
+            entryYieldElided += g
+          }
+          rankRound += 1
+        }
+      }
+      // Final independent-set pass for remaining eligible methods (mutually-
+      // calling pairs or depth >= 5), sorted ascending by NIR instruction count
+      // so compact hot guard/write helpers take priority.
+      val mustKeepEntryYield = mutable.Set.empty[nir.Global]
+      val remaining = eligible
+        .filter { case (d, _) => !ranked.contains(d.name) }
+        .sortBy { case (d, _) => d.insts.length }
+      remaining.foreach {
+        case (d, cs) =>
+          val unrankedCallees = cs.filter(c => eligibleNames.contains(c) && !ranked.contains(c))
+          if (unrankedCallees.size <= 32 &&
+              !mustKeepEntryYield.contains(d.name) &&
+              unrankedCallees.forall(c => !entryYieldElided.contains(c))) {
+            entryYieldElided += d.name
+            unrankedCallees.foreach(mustKeepEntryYield += _)
+          }
+      }
+    }
+
+    // Compensatory LLVM `inlinehint` (+100 inline cost headroom, not forced
+    // `alwaysinline`) for originally-compact non-recursive `MayInline` methods
+    // (`<= 64` pre-lowering NIR instructions, `<= 80` when entry yieldpoint is
+    // also elided, or `<= 160` total with `<= 48` hot-path instructions outside
+    // cold never-returning throw blocks) so Helix barrier expansion does not
+    // starve LLVM's inliner on compact guard/helper methods.
+    def fastPathInstCount(d: nir.Defn.Define): Int = {
+      val cfg = nir.ControlFlow.Graph(d.insts)
+      val cold = mutable.HashSet.empty[nir.ControlFlow.Block]
+      val work = mutable.ArrayBuffer.empty[nir.ControlFlow.Block]
+      cfg.all.foreach { b =>
+        val insts = b.insts
+        val isCold = insts.nonEmpty && ((insts.last match {
+          case _: nir.Inst.Throw | _: nir.Inst.Unreachable => true
+          case _                                           => false
+        }) || insts.exists {
+          case nir.Inst.Let(_, nir.Op.Call(ty, _, _), _) =>
+            ty.ret == nir.Type.Nothing
+          case _ => false
+        })
+        if (isCold) {
+          cold += b
+          work += b
+        }
+      }
+      var wi = 0
+      while (wi < work.length) {
+        val b = work(wi)
+        wi += 1
+        b.inEdges.foreach { e =>
+          if (!e.next.isInstanceOf[nir.Next.Unwind]) {
+            val pred = e.from
+            if (!cold.contains(pred) &&
+                pred.outEdges.exists(oe => !oe.next.isInstanceOf[nir.Next.Unwind]) &&
+                pred.outEdges.forall(oe => oe.next.isInstanceOf[nir.Next.Unwind] || cold.contains(oe.to))) {
+              cold += pred
+              work += pred
+            }
+          }
+        }
+      }
+      var count = 0
+      cfg.all.foreach { b =>
+        if (!cold.contains(b)) count += b.insts.size
+      }
+      count
+    }
+
+    val compactInline = mutable.Set.empty[nir.Global]
+    if (meta.config.optimize) {
+      meta.analysis.defns.foreach {
+        case d: nir.Defn.Define
+            if d.insts.nonEmpty &&
+              !d.attrs.isExtern &&
+              !d.attrs.isStub &&
+              d.attrs.inlineHint == nir.Attr.MayInline &&
+              d.attrs.opt != nir.Attr.NoOpt &&
+              !d.name.sig.isGenerated &&
+              !ExternalThreadEntry.shouldGuard(d) &&
+              !meta.analysis.references.isSelfRecursive(d.name) &&
+              d.insts.exists(_.isInstanceOf[nir.Inst.Ret]) &&
+              (d.insts.length <= 64 ||
+              (d.insts.length <= 80 && entryYieldElided.contains(d.name)) ||
+              (d.insts.length <= 160 && fastPathInstCount(d) <= 48)) =>
+          compactInline += d.name
+        case _ => ()
+      }
+    }
+
+    // Compact acyclic leaf methods (<= 48 pre-lowering NIR insts, zero loops,
+    // zero unwinds, zero allocations/throws, and no calls other than
+    // safepoint-free intrinsics/callees). Used by `HelixColdOutliner` to
+    // recognize fast-path predicates such as `hasCapacity` without weakening
+    // bounded TTSP.
+    def isLeafFastBody(insts: Seq[nir.Inst]): Boolean = {
+      val seenLabels = mutable.LongMap.empty[Unit]
+      val it = insts.iterator
+      while (it.hasNext) {
+        it.next() match {
+          case nir.Inst.Label(id, _) =>
+            seenLabels(id.id) = ()
+          case nir.Inst.Let(_, op, unwind) =>
+            if (unwind ne nir.Next.None) return false
+            op match {
+              case nir.Op.Call(_, nir.Val.Global(callee, _), _) =>
+                if (!(isSafepointFreeIntrinsic(callee) || safepointFree.contains(callee))) {
+                  return false
+                }
+              case _: nir.Op.Call | _: nir.Op.Classalloc | _: nir.Op.Arrayalloc | _: nir.Op.Box | _: nir.Op.Unbox | _: nir.Op.Module | _: nir.Op.Method |
+                  _: nir.Op.Dynmethod | _: nir.Op.As | _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Stackalloc | _: nir.Op.Lambda |
+                  _: nir.Op.Fence | _: nir.Op.Atomic =>
+                return false
+              case _ => ()
+            }
+          case nir.Inst.Jump(nir.Next.Label(lbl, _)) =>
+            if (seenLabels.contains(lbl.id)) return false
+          case nir.Inst.If(_, nir.Next.Label(t, _), nir.Next.Label(e, _)) =>
+            if (seenLabels.contains(t.id) || seenLabels.contains(e.id)) return false
+          case nir.Inst.Switch(_, nir.Next.Label(d, _), cases) =>
+            if (seenLabels.contains(d.id)) return false
+            val cit = cases.iterator
+            while (cit.hasNext) {
+              cit.next() match {
+                case nir.Next.Case(_, nir.Next.Label(c, _)) if seenLabels.contains(c.id) =>
+                  return false
+                case _ => ()
+              }
+            }
+          case _: nir.Inst.Ret => ()
+          case _               => return false
+        }
+      }
+      true
+    }
+
+    val leafFast = mutable.Set.empty[nir.Global]
+    if (meta.config.optimize) {
+      meta.analysis.defns.foreach {
+        case d: nir.Defn.Define
+            if d.insts.nonEmpty &&
+              d.insts.length <= 48 &&
+              !d.attrs.isExtern &&
+              !d.attrs.isStub &&
+              d.attrs.opt != nir.Attr.NoOpt &&
+              !d.hasUnwind &&
+              !d.hasStackalloc &&
+              !ExternalThreadEntry.shouldGuard(d) &&
+              !meta.analysis.references.isSelfRecursive(d.name) &&
+              d.insts.exists(_.isInstanceOf[nir.Inst.Ret]) &&
+              isLeafFastBody(d.insts) =>
+          leafFast += d.name
+        case _ => ()
+      }
+    }
+
     new HelixLoweringAnalysis(
       nonHeapClasses = nonHeap.toSet,
       mayBeNonHeapTypes = mayBeNonHeap.toSet,
@@ -3185,7 +3833,10 @@ private[scalanative] object HelixLoweringAnalysis {
       definitelyNonNullFields = nonNullFields.toSet,
       heapOnlyFields = heapOnlyFieldsSet.toSet,
       nonEscapingBoxedPtrRetMethods = nonEscapingBoxedPtrRet.toSet,
-      offHeapRawPtrEscapingClasses = offHeapPinnedClasses.toSet
+      offHeapRawPtrEscapingClasses = offHeapPinnedClasses.toSet,
+      entryYieldElidedMethods = entryYieldElided.toSet,
+      compactInlineCandidates = compactInline.toSet,
+      leafFastCallees = leafFast.toSet
     )
   }
 }

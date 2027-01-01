@@ -483,7 +483,11 @@ private[scalanative] object Lower {
         // the stack pointer, keep the slot in memory and address the frame by the
         // frame pointer, which is stale in the copy of a multi-shot continuation.
         // Polling before `ret` instead would keep calls out of tail position.
-        genGCYieldpoint(buf)(defn.pos, nir.ScopeId.TopLevel)
+        if (!platform.useHelixGCBarriers ||
+            !(meta.helixLoweringAnalysis.canElideEntryYieldPoint(defn.name) ||
+              HelixColdOutliner.isOutlinedFastWrapper(defn, meta.helixLoweringAnalysis))) {
+          genGCYieldpoint(buf)(defn.pos, nir.ScopeId.TopLevel)
+        }
 
         // Stack checks can throw too; use the entry cleanup handler when present.
         // On Windows the VEH only sets a pending flag; this poll throws so
@@ -678,6 +682,8 @@ private[scalanative] object Lower {
             next match {
               case nir.Next.Label(target, _)
                   if labelPositions(target) <= currentBlockPosition &&
+                    (!platform.useHelixGCBarriers ||
+                    helixLowering.isCycleBackedge(currentBlock.id, target)) &&
                     !loopVersioning.suppressYieldBackedges.contains(
                       (currentBlock.id, target)
                     ) =>
@@ -3220,13 +3226,30 @@ private[scalanative] object Lower {
             val loadL, doneL = fresh()
             val instance = buf.let(nir.Op.Load(moduleTy, ready, Some(nir.MemoryOrder.Acquire)), nir.Next.None)
             val isReady = buf.comp(nir.Comp.Ine, moduleTy, instance, nir.Val.Null, nir.Next.None)
-            buf.branch(isReady, nir.Next.Label(doneL, Seq(instance)), nir.Next(loadL))
-            buf.label(loadL)
-            val loaded = buf.let(nir.Op.Call(loadSig, load, Seq.empty), unwind)
-            buf.jump(doneL, Seq(loaded))
-            val module = nir.Val.Local(n, moduleTy)
-            buf.label(doneL, Seq(module))
-            module
+            val savedEvac =
+              if (platform.useHelixGCBarriers) helixLowering.currentCachedIsEvac
+              else None
+            savedEvac match {
+              case Some(evacBefore) =>
+                buf.branch(isReady, nir.Next.Label(doneL, Seq(instance, evacBefore)), nir.Next(loadL))
+                buf.label(loadL)
+                val loaded = buf.let(nir.Op.Call(loadSig, load, Seq.empty), unwind)
+                val evacAfter = helixLowering.genFreshIsEvac(buf, nir.Next.None)(fresh.get, srcPosition, scopeId)
+                buf.jump(doneL, Seq(loaded, evacAfter))
+                val module = nir.Val.Local(n, moduleTy)
+                val mergedEvac = nir.Val.Local(fresh(), nir.Type.Bool)
+                buf.label(doneL, Seq(module, mergedEvac))
+                helixLowering.recordInlineModulePreservedEvac(mergedEvac)
+                module
+              case None =>
+                buf.branch(isReady, nir.Next.Label(doneL, Seq(instance)), nir.Next(loadL))
+                buf.label(loadL)
+                val loaded = buf.let(nir.Op.Call(loadSig, load, Seq.empty), unwind)
+                buf.jump(doneL, Seq(loaded))
+                val module = nir.Val.Local(n, moduleTy)
+                buf.label(doneL, Seq(module))
+                module
+            }
           }
       }
     }

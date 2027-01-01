@@ -11646,4 +11646,201 @@ class HelixLoweringTest extends CodeGenSpec {
       }
     } finally IO.deleteRecursive(outDir)
   }
+
+  @Test def helixColdOutlinerAndAvailableExternallyCrossTuContract(): Unit = {
+    val sources = Map(
+      "pkgA/GuardBuf.scala" ->
+        """|package pkgA
+           |
+           |final class GuardBuf(private var data: Array[Byte], private var cap: Int) {
+           |  @noinline def hasCap(pos: Int, req: Int): Boolean =
+           |    pos >= 0 && req >= 0 && cap - pos >= req
+           |
+           |  def ensureOrThrow(pos: Int, req: Int): Unit = {
+           |    if (!hasCap(pos, req)) {
+           |      val sb = new java.lang.StringBuilder(64)
+           |      sb.append("overflow pos=")
+           |      sb.append(pos)
+           |      sb.append(" req=")
+           |      sb.append(req)
+           |      sb.append(" cap=")
+           |      sb.append(cap)
+           |      throw new IllegalStateException(sb.toString)
+           |    }
+           |  }
+           |
+           |  def ensureOrGrow(pos: Int, req: Int): Unit = {
+           |    if (!hasCap(pos, req)) {
+           |      var next = data.length
+           |      while (next < pos + req) {
+           |        next = next * 2
+           |      }
+           |      val arr = new Array[Byte](next)
+           |      System.arraycopy(data, 0, arr, 0, pos)
+           |      data = arr
+           |      cap = next
+           |    }
+           |  }
+           |
+           |  def ensureOrGrowLoopHeader(pos: Int, req: Int): Unit = {
+           |    var next = cap
+           |    if (!hasCap(pos, req)) {
+           |      while (next < pos + req) {
+           |        next = if (next <= 0) 16 else next * 2
+           |      }
+           |      val arr = new Array[Byte](next)
+           |      System.arraycopy(data, 0, arr, 0, pos)
+           |      data = arr
+           |      cap = next
+           |    }
+           |  }
+           |
+           |  def checkAsciiValue(s: String): Boolean = {
+           |    val n = s.length
+           |    if (n == 0) return true
+           |    var i = 0
+           |    while (i < n) {
+           |      if (s.charAt(i) >= 128) return false
+           |      i += 1
+           |    }
+           |    true
+           |  }
+           |
+           |  def updateLoopNoAlloc(arr: Array[Byte], len: Int): Unit = {
+           |    if (len <= 0) return
+           |    var i = 0
+           |    var acc = 0
+           |    while (i < len) {
+           |      acc = (acc * 31) ^ arr(i)
+           |      arr(i) = acc.toByte
+           |      i += 1
+           |    }
+           |  }
+           |
+           |  def readAt(pos: Int): Byte = {
+           |    ensureOrThrow(pos, 1)
+           |    data(pos)
+           |  }
+           |}
+           |""".stripMargin,
+      "pkgB/Main.scala" ->
+        """|package pkgB
+           |import pkgA.GuardBuf
+           |
+           |object Main {
+           |  @noinline def useGuard(b: GuardBuf, p: Int, s: String, a: Array[Byte]): Int = {
+           |    b.ensureOrGrow(p, 1)
+           |    b.ensureOrGrowLoopHeader(p, 1)
+           |    b.updateLoopNoAlloc(a, a.length)
+           |    val ok = if (b.checkAsciiValue(s)) 1 else 0
+           |    b.readAt(p).toInt + ok
+           |  }
+           |  def main(args: Array[String]): Unit = {
+           |    val buf = new GuardBuf(new Array[Byte](16), 16)
+           |    println(useGuard(buf, 0, "hello", new Array[Byte](4)))
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    codegen(
+      entry = "pkgB.Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withLTO(build.LTO.none)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withIncrementalCompilation(true)
+        .withSourceLevelDebuggingConfig(_.enableAll)
+    ) {
+      case (_, _, outfiles) =>
+        val irByFile = outfiles.map(p =>
+          p -> new String(java.nio.file.Files.readAllBytes(p))
+        )
+        val defineLines = irByFile.flatMap {
+          case (_, ir) => ir.linesIterator.filter(_.startsWith("define "))
+        }
+
+        // 1. Throwing guard & allocating Unit guard are outlined into cold noinline siblings.
+        assertTrue(
+          "Expected $helix_cold$ outline for always-throwing ensureOrThrow",
+          defineLines.exists(l =>
+            l.contains("$helix_cold$") && l.contains("ensureOrThrow")
+          )
+        )
+        assertTrue(
+          "Expected $helix_cold$ outline for allocating Unit ensureOrGrow",
+          defineLines.exists(l =>
+            l.contains("$helix_cold$") && l.contains("ensureOrGrow")
+          )
+        )
+        assertTrue(
+          "Expected $helix_cold$ outline for loop-header cEntry ensureOrGrowLoopHeader",
+          defineLines.exists(l =>
+            l.contains("$helix_cold$") && l.contains("ensureOrGrowLoopHeader")
+          )
+        )
+        // Verify zero duplicate SSA parameter definitions in outlined `$helix_cold$` bodies
+        // (regression check when `cEntry` carries block parameters / loop PHI nodes).
+        val coldBodies = irByFile.flatMap {
+          case (_, ir) =>
+            val pat = "(?s)define [^\\n]*\\$helix_cold\\$[^\\n]+\\{.*?\\n\\}".r
+            pat.findAllIn(ir).toSeq
+        }
+        assertTrue(
+          "Expected non-empty $helix_cold$ bodies",
+          coldBodies.nonEmpty
+        )
+        coldBodies.foreach { body =>
+          val sigParams =
+            "\\(([^)]*)\\)".r
+              .findFirstMatchIn(body.linesIterator.next())
+              .map(_.group(1))
+              .getOrElse("")
+          val paramRegs = "%_[0-9]+".r.findAllIn(sigParams).toSet
+          val defRegs = "(?m)^\\s*(%_[0-9]+)\\s*=".r
+            .findAllMatchIn(body)
+            .map(_.group(1))
+            .toSeq
+          val dupWithParam = defRegs.filter(paramRegs.contains)
+          assertTrue(
+            s"Outlined cold sibling must not redefine parameter SSA regs (${dupWithParam.mkString(",")}):\n$body",
+            dupWithParam.isEmpty
+          )
+        }
+
+        // 2. Value-returning Boolean method & non-allocating Unit loop are NOT outlined.
+        val checkAsciiColdLines = defineLines.filter(l =>
+          l.contains("$helix_cold$") && l.contains("checkAsciiValue")
+        )
+        assertTrue(
+          s"Value-returning checkAsciiValue must not be cold-outlined, found:\n${checkAsciiColdLines.mkString("\n")}",
+          checkAsciiColdLines.isEmpty
+        )
+        assertFalse(
+          "Non-allocating Unit updateLoopNoAlloc must not be cold-outlined",
+          defineLines.exists(l =>
+            l.contains("$helix_cold$") && l.contains("updateLoopNoAlloc")
+          )
+        )
+
+        // 3. Cross-TU compact helper imported as `available_externally` with zero `!dbg`.
+        val availFns = irByFile.flatMap {
+          case (_, ir) =>
+            val pat = "(?s)define available_externally [^\\n]+\\{.*?\\n\\}".r
+            pat.findAllIn(ir).toSeq
+        }
+        assertTrue(
+          "Expected at least one cross-TU `define available_externally` helper under Helix LTO.None",
+          availFns.nonEmpty
+        )
+        availFns.foreach { fnIr =>
+          assertFalse(
+            s"`available_externally` helper must carry zero !dbg metadata:\n$fnIr",
+            fnIr.contains("!dbg") || fnIr.contains("llvm.dbg.")
+          )
+        }
+    }
+  }
 }
