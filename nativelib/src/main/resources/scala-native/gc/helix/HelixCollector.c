@@ -585,18 +585,17 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                 }
                 if (UNLIKELY(helix_shouldDeferReferenceKind(
                         heap, Rtti_ReferenceKind(rtti)))) {
-                    if (youngCtx != NULL && youngCtx->youngWeakStack != NULL) {
-                        HelixLocalStack_Push(youngCtx->youngWeakStack,
-                                             (void *)copy);
-                    } else {
-                        void *item = (void *)copy;
-                        HelixWorkQueue_PushItems(&heap->youngWeakRefQueue,
-                                                 &item, 1);
-                    }
-                    // Co-running Young + Old GC: if this surviving Reference
-                    // was evacuated out of Young CSet before
-                    // helix_workerOldMark visited it, register its To-Space
-                    // copy in oldWeakRefQueue so Old WeakProc still
+                    // Step 2 (`visitObjectPreciseSlotsRangeWithHeader`,
+                    // `HELIX_VISIT_YOUNG_CARD`) inspects `copy`'s referent
+                    // exactly once and enqueues `copy` onto `youngWeakStack` /
+                    // `youngWeakRefQueue` only if its referent actually targets
+                    // Young CSet, YoungPinned, YOUNG_EAGER_LEAF, or active Old
+                    // Group CSet (avoiding 2x duplicate enqueueing and null/Old
+                    // noise that would prematurely abort single-STW
+                    // micro-Young). Co-running Young + Old GC: if this
+                    // surviving Reference was evacuated out of Young CSet
+                    // before helix_workerOldMark visited it, register its
+                    // To-Space copy in oldWeakRefQueue so Old WeakProc still
                     // clears/updates any Old referent.
                     if (atomic_load_explicit(&heap->oldMarkingActive,
                                              memory_order_acquire)) {
@@ -655,10 +654,11 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                 // 2) Dirty active cardTable & oldDeltaCards (Window A closure
                 //    so subsequent preemptive Young GCs see copy's card).
                 // 3) Window B closure: if HELIX_EVAC_ACTIVE_YOUNG is currently
-                //    armed, push `copy` onto youngWorkQueue (and
-                //    youngWeakRefQueue if deferred Reference) so Finish-Young
-                //    STW drains any Young CSet pointers inside `copy` before
-                //    reclaiming Young CSet regions.
+                //    armed, push `copy` onto youngWorkQueue so Step 2 /
+                //    `drainYoungWindowBInStw` drains any Young CSet pointers
+                //    (and enqueues any deferred Reference with a CSet/eager
+                //    referent onto `youngWeakRefQueue` once) before reclaiming
+                //    Young CSet regions.
                 MutatorThread *self = currentMutatorThread;
                 // Push large/medium (> 64 KiB) pointer-bearing copies directly
                 // onto `oldLvbCopyQueue` so Phase 4.3b drains them concurrently
@@ -694,18 +694,6 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                     } else {
                         HelixWorkQueue_PushItems(&heap->youngWorkQueue, &yItem,
                                                  1);
-                    }
-                    if (UNLIKELY(helix_shouldDeferReferenceKind(
-                            heap, Rtti_ReferenceKind(rtti)))) {
-                        if (youngCtx != NULL &&
-                            youngCtx->youngWeakStack != NULL) {
-                            HelixLocalStack_Push(youngCtx->youngWeakStack,
-                                                 (void *)copy);
-                        } else {
-                            void *wItem = (void *)copy;
-                            HelixWorkQueue_PushItems(&heap->youngWeakRefQueue,
-                                                     &wItem, 1);
-                        }
                     }
                 }
             }
@@ -937,8 +925,11 @@ static void rescuePinnedCSetSlotVisitor(HelixHeap *heap, void *slot,
         HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
             &heap->regions[targetR].state, memory_order_relaxed);
         if (resSt == HELIX_REGION_YOUNG ||
-            resSt == HELIX_REGION_YOUNG_SURVIVOR) {
-            heap->cardTable[sc] = 1;
+            resSt == HELIX_REGION_YOUNG_SURVIVOR ||
+            UNLIKELY(HelixRegion_HasFlagRelaxed(
+                &heap->regions[targetR], HELIX_REGION_FLAG_YOUNG_EAGER))) {
+            atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardTable[sc],
+                                  HELIX_CARD_DIRTY, memory_order_relaxed);
         }
     } else if (ctx->csetTag == HELIX_CSET_YOUNG) {
         if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(heap->csetTable[targetR]))) {
@@ -970,7 +961,101 @@ static void rescuePinnedCSetSlotVisitor(HelixHeap *heap, void *slot,
             UNLIKELY(HelixRegion_HasFlagRelaxed(
                 &heap->regions[targetR], HELIX_REGION_FLAG_YOUNG_EAGER))) {
             size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
-            heap->cardTable[sc] = 1;
+            atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardTable[sc],
+                                  HELIX_CARD_DIRTY, memory_order_relaxed);
+        }
+    }
+}
+
+// Deferred weak/soft/phantom referent handler for STW pinned-CSet rescue:
+// NEVER stamps `HELIX_CYCLE_PIN_YOUNG`, `youngPinLiveBitmap`, or `LEAF_HIT`
+// on a dying target (preventing weak-referent resurrection and false retention
+// of dead `YOUNG_EAGER_LEAF` spans). Instead, updates already-forwarded
+// referents or defers to `youngWeakRefQueue` until the strong rescue fixpoint
+// closes, and clears dead `HELIX_CSET_OLD` referents directly.
+static void rescuePinnedCSetWeakReferentSTW(HelixHeap *heap, Object *obj,
+                                            void *refSlot,
+                                            RescuePinnedCSetCtx *ctx) {
+    uintptr_t val = HelixSlot_Load(refSlot, false, memory_order_acquire);
+    if (val == 0U || !HelixHeap_ContainsAddr(heap, val) ||
+        (val & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+        return;
+    }
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint32_t targetR = HelixHeap_RegionIndex(heap, val);
+    if (targetR >= committed) {
+        return;
+    }
+    uint8_t targetCSet = heap->csetTable[targetR];
+    if (ctx->csetTag == HELIX_CSET_YOUNG) {
+        if (targetCSet == HELIX_CSET_YOUNG) {
+            if (UNLIKELY(atomic_load_explicit(
+                             &heap->regions[targetR].bitmapState,
+                             memory_order_acquire) != HELIX_BM_FULL)) {
+                HelixHeap_EnsureRegionBitmapMaterialized(heap, targetR);
+            }
+            if (!HelixHeap_IsValidObjectStart(heap, (const Object *)val)) {
+                return;
+            }
+            uintptr_t th = HelixObject_LoadHeaderRelaxed((Object *)val);
+            if (HelixObject_IsForwardedWord(th)) {
+                Object *fwd = HelixObject_ForwardedAddr(th);
+                HelixSlot_Store(refSlot, false, (uintptr_t)fwd,
+                                memory_order_release);
+                val = (uintptr_t)fwd;
+                if (!HelixHeap_ContainsAddr(heap, val)) {
+                    return;
+                }
+                targetR = HelixHeap_RegionIndex(heap, val);
+                if (targetR >= committed) {
+                    return;
+                }
+                HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
+                    &heap->regions[targetR].state, memory_order_relaxed);
+                if (resSt == HELIX_REGION_YOUNG ||
+                    resSt == HELIX_REGION_YOUNG_SURVIVOR ||
+                    UNLIKELY(HelixRegion_HasFlagRelaxed(
+                        &heap->regions[targetR],
+                        HELIX_REGION_FLAG_YOUNG_EAGER))) {
+                    size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)refSlot);
+                    atomic_store_explicit(
+                        (_Atomic(uint8_t) *)&heap->cardTable[sc],
+                        HELIX_CARD_DIRTY, memory_order_relaxed);
+                }
+            } else {
+                void *item = (void *)obj;
+                HelixWorkQueue_PushItems(&heap->youngWeakRefQueue, &item, 1);
+            }
+        } else if (HelixHeap_IsYoungPinnedCSet(targetCSet) ||
+                   targetCSet == HELIX_CSET_YOUNG_EAGER_LEAF) {
+            void *item = (void *)obj;
+            HelixWorkQueue_PushItems(&heap->youngWeakRefQueue, &item, 1);
+        } else {
+            HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
+                &heap->regions[targetR].state, memory_order_relaxed);
+            if (resSt == HELIX_REGION_YOUNG ||
+                resSt == HELIX_REGION_YOUNG_SURVIVOR ||
+                UNLIKELY(HelixRegion_HasFlagRelaxed(
+                    &heap->regions[targetR], HELIX_REGION_FLAG_YOUNG_EAGER))) {
+                size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)refSlot);
+                atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardTable[sc],
+                                      HELIX_CARD_DIRTY, memory_order_relaxed);
+            }
+            if (UNLIKELY(targetCSet == HELIX_CSET_OLD &&
+                         atomic_load_explicit(&heap->oldGroupEvacActive,
+                                              memory_order_relaxed))) {
+                void *item = (void *)obj;
+                HelixWorkQueue_PushItems(&heap->youngWeakRefQueue, &item, 1);
+            }
+        }
+    } else if (ctx->csetTag == HELIX_CSET_OLD) {
+        if (targetCSet == HELIX_CSET_OLD &&
+            !HelixCollector_IsObjectLiveAfterOldMark(heap, (Object *)val)) {
+            HelixSlot_Store(refSlot, false, 0U, memory_order_release);
+            atomic_store_explicit(&heap->weakRefsCollectedPending, true,
+                                  memory_order_release);
+        } else {
+            rescuePinnedCSetSlotVisitor(heap, refSlot, false, obj, ctx);
         }
     }
 }
@@ -1011,10 +1096,15 @@ static bool rescueScanGranuleRange(HelixHeap *heap, const HelixBitmap *bm,
             if (HelixObject_IsPointerFree(rtti)) {
                 continue;
             }
+            int32_t refKind = Rtti_ReferenceKind(rtti);
+            bool deferRef = helix_shouldDeferReferenceKind(heap, refKind);
             visitObjectPreciseSlotsRangeWithHeader(
-                heap, obj, h, 0, UINTPTR_MAX, true,
-                HELIX_VISIT_ALL_REFS_FOR_UPDATE, rescuePinnedCSetSlotVisitor,
-                &ctx);
+                heap, obj, h, 0, UINTPTR_MAX, !deferRef, HELIX_VISIT_STRONG,
+                rescuePinnedCSetSlotVisitor, &ctx);
+            if (UNLIKELY(deferRef)) {
+                rescuePinnedCSetWeakReferentSTW(
+                    heap, obj, HelixObject_ReferentSlot(obj), &ctx);
+            }
         }
     }
     return ctx.pinnedNewRegion;

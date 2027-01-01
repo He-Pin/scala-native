@@ -25671,3 +25671,485 @@ void test_promotion_clean_cards_and_parallel_f2a_prune(void) {
            "marking & parallel Phase F2a pruning OK; prunedDead=%zu/%zu)\n",
            prunedDeadCount, pinCount);
 }
+
+// =============================================================================
+// [Test 161] Rescued-Region WeakRef Non-Resurrection of Dead YOUNG_EAGER_LEAF
+//            Spans, Exact-Trace Pinned-Only Young Non-Skip, Single-Enqueue
+//            WeakRef Micro-Young Threshold, and Old->YOUNG_EAGER Verifier Gate
+// =============================================================================
+static _Atomic(uintptr_t) test161Roots[8];
+static uintptr_t test161SavedDeadAddrs[4];
+
+static NOINLINE void test161PopulateRescuedRegion(size_t medBytes,
+                                                  size_t humBytes,
+                                                  uint32_t *outRescuedReg,
+                                                  uint32_t *outDeadHumHead,
+                                                  uint32_t *outDeadMedHead,
+                                                  uint32_t *outLiveHumHead) {
+    HelixHeap *heap = &helixHeap;
+    // Start a fresh Young region for the rescued WeakRef/SoftRef holders.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+
+    // 1. Dead Humongous LEAF span (`YOUNG_EAGER`).
+    ArrayHeader *deadHum =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humBytes, 1U);
+    assert(deadHum != NULL);
+    uint32_t deadHumR = HelixHeap_RegionIndex(heap, (uintptr_t)deadHum);
+    assert(HelixRegion_HasFlag(&heap->regions[deadHumR],
+                               HELIX_REGION_FLAG_YOUNG_EAGER));
+    *outDeadHumHead = HelixHeap_SpanHeadId(heap, deadHumR);
+
+    // 2. Dead closed 4x Medium LEAF Super-Region (`YOUNG_EAGER`): fill > 4R so
+    //    the first super-region is closed and excluded from
+    //    `activeMediumLeafPool`.
+    ArrayHeader *deadMed =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, medBytes, 1U);
+    assert(deadMed != NULL);
+    uint32_t deadMedR = HelixHeap_RegionIndex(heap, (uintptr_t)deadMed);
+    assert(HelixRegion_HasFlag(&heap->regions[deadMedR],
+                               HELIX_REGION_FLAG_YOUNG_EAGER));
+    *outDeadMedHead = HelixHeap_SpanHeadId(heap, deadMedR);
+    for (int i = 0; i < 6; i++) {
+        ArrayHeader *filler = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, medBytes, 1U);
+        assert(filler != NULL);
+        (void)filler;
+    }
+
+    // 3. Live strongly-rooted Humongous LEAF span (`YOUNG_EAGER`).
+    ArrayHeader *liveHum =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humBytes, 1U);
+    assert(liveHum != NULL);
+    uint32_t liveHumR = HelixHeap_RegionIndex(heap, (uintptr_t)liveHum);
+    assert(HelixRegion_HasFlag(&heap->regions[liveHumR],
+                               HELIX_REGION_FLAG_YOUNG_EAGER));
+    *outLiveHumHead = HelixHeap_SpanHeadId(heap, liveHumR);
+    helixStoreRef(&test161Roots[3], liveHum);
+
+    // 4. Allocate WeakRef -> deadHum, SoftRef -> deadMed, WeakRef -> liveHum
+    //    in the same fresh Young region `R_rescued`.
+    TestWeakRef *wrDeadHum = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    TestQueuedRef *srDeadMed = (TestQueuedRef *)scalanative_GC_alloc_small(
+        softRefRtti, sizeof(TestQueuedRef));
+    TestWeakRef *wrLiveHum = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    assert(wrDeadHum != NULL && srDeadMed != NULL && wrLiveHum != NULL);
+    HelixSlot_Store(&wrDeadHum->referent, false, (uintptr_t)deadHum,
+                    memory_order_release);
+    HelixSlot_Store(&srDeadMed->referent, false, (uintptr_t)deadMed,
+                    memory_order_release);
+    HelixSlot_Store(&srDeadMed->nextReference, false, 0U, memory_order_release);
+    HelixSlot_Store(&srDeadMed->payloadNode, false, 0U, memory_order_release);
+    HelixSlot_Store(&wrLiveHum->referent, false, (uintptr_t)liveHum,
+                    memory_order_release);
+
+    uint32_t r0 = HelixHeap_RegionIndex(heap, (uintptr_t)wrDeadHum);
+    assert(r0 == HelixHeap_RegionIndex(heap, (uintptr_t)srDeadMed));
+    assert(r0 == HelixHeap_RegionIndex(heap, (uintptr_t)wrLiveHum));
+    *outRescuedReg = r0;
+    helixStoreRef(&test161Roots[0], wrDeadHum);
+    helixStoreRef(&test161Roots[1], srDeadMed);
+    helixStoreRef(&test161Roots[2], wrLiveHum);
+    test160ScrubStack();
+}
+
+static NOINLINE void test161PopulateExactTraceOnly(size_t medBytes,
+                                                   uint32_t *outPinReg) {
+    HelixHeap *heap = &helixHeap;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+
+    TestNode *live =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    TestNode *deadTarget =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    TestNode *deadSib =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    TestWeakRef *wrToDead = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    assert(live != NULL && deadTarget != NULL && deadSib != NULL &&
+           wrToDead != NULL);
+    live->id = 16101ULL;
+    deadTarget->id = 16102ULL;
+    deadSib->id = 16103ULL;
+    HelixSlot_Store(&live->next, false, (uintptr_t)wrToDead,
+                    memory_order_release);
+    HelixSlot_Store(&wrToDead->referent, false, (uintptr_t)deadTarget,
+                    memory_order_release);
+
+    uint32_t pr = HelixHeap_RegionIndex(heap, (uintptr_t)live);
+    assert(pr == HelixHeap_RegionIndex(heap, (uintptr_t)deadTarget));
+    assert(pr == HelixHeap_RegionIndex(heap, (uintptr_t)deadSib));
+    assert(pr == HelixHeap_RegionIndex(heap, (uintptr_t)wrToDead));
+    *outPinReg = pr;
+    // Interior conservative root word pins `pr` for exact non-leaf tracing
+    // (`youngPinnedTraceCount == 1`, `csetCount == 0`).
+    atomic_store_explicit(&test161Roots[0], (uintptr_t)live + 4U,
+                          memory_order_release);
+    test161SavedDeadAddrs[0] = (uintptr_t)deadTarget;
+    test161SavedDeadAddrs[1] = (uintptr_t)deadSib;
+
+    // Also keep one open 4x Medium LEAF super-region in `activeMediumLeafPool`
+    // so `youngEagerLeafProbeCount == 0` while `youngPinnedTraceCount == 1`.
+    ArrayHeader *openMed =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, medBytes, 1U);
+    assert(openMed != NULL);
+    helixStoreRef(&test161Roots[1], openMed);
+    test160ScrubStack();
+}
+
+static NOINLINE void test161Populate40WeakRefs(void) {
+    HelixHeap *heap = &helixHeap;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 40U, sizeof(HelixRef_t));
+    assert(arr != NULL);
+    HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(arr + 1);
+    for (int i = 0; i < 40; i++) {
+        TestNode *deadObj =
+            (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
+            weakRefRtti, sizeof(TestWeakRef));
+        assert(deadObj != NULL && wr != NULL);
+        deadObj->id = 16200ULL + (uint64_t)i;
+        HelixSlot_Store(&wr->referent, false, (uintptr_t)deadObj,
+                        memory_order_release);
+        helixStoreRef(&slots[i], wr);
+    }
+    helixStoreRef(&test161Roots[0], arr);
+    test160ScrubStack();
+}
+
+void test_weakref_young_eager_rescue_dedup_and_verify(void) {
+    printf("[Test 161] Rescued-region WeakRef non-resurrection of dead "
+           "YOUNG_EAGER_LEAF, exact-trace-only Young non-skip, single-enqueue "
+           "WeakRef dedup & Old->YOUNG_EAGER verifier gate...\n");
+    HelixHeap *heap = &helixHeap;
+    const size_t rSz = heap->regionSize;
+    const size_t medBytes = (rSz * 3U) / 4U;
+    const size_t humBytes = (rSz * 5U) / 2U;
+
+    bool savedVerify =
+        atomic_load_explicit(&heap->verifyEnabled, memory_order_acquire);
+    atomic_store_explicit(&heap->verifyEnabled, true, memory_order_release);
+    memset(test161Roots, 0, sizeof(test161Roots));
+    scalanative_GC_add_roots((void *)test161Roots, (void *)(test161Roots + 8));
+
+    quiesceBgGcBegin();
+    atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_release);
+    atomic_store_explicit(&heap->bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+
+    // 1. STW Pinned-CSet rescue MUST NOT stamp LEAF_HIT on dead
+    // YOUNG_EAGER_LEAF
+    //    spans via WeakReference or deferred SoftReference
+    //    (`clearSoftReferences = true`), and subsequent Young GC reclaims both
+    //    dead spans cleanly with 0 Old GCs while preserving the live sibling
+    //    WeakRef + dirty card.
+    {
+        HelixCollector_CollectFullSTW(heap, true, false);
+        uint32_t rescuedReg = UINT32_MAX;
+        uint32_t deadHumHead = UINT32_MAX;
+        uint32_t deadMedHead = UINT32_MAX;
+        uint32_t liveHumHead = UINT32_MAX;
+        test161PopulateRescuedRegion(medBytes, humBytes, &rescuedReg,
+                                     &deadHumHead, &deadMedHead, &liveHumHead);
+        scrubStackFrame();
+
+        // Direct deterministic STW rescue check (exercises
+        // `helix_rescuePinnedCSetRegionsSTW` -> `rescueScanGranuleRange` ->
+        // `rescuePinnedCSetWeakReferentSTW` directly on `rescuedReg`).
+        HelixSynchronizer_AcquireBlocking(true);
+        bool savedClearSoft = atomic_load_explicit(&heap->clearSoftReferences,
+                                                   memory_order_relaxed);
+        atomic_store_explicit(&heap->clearSoftReferences, true,
+                              memory_order_relaxed);
+        uint32_t committed = HelixHeap_CommittedRegions(heap);
+        uint32_t deadHumSpan = HelixHeap_SpanLength(heap, deadHumHead);
+        uint32_t deadMedSpan = HelixHeap_SpanLength(heap, deadMedHead);
+        uint32_t liveHumSpan = HelixHeap_SpanLength(heap, liveHumHead);
+
+        HelixWorkQueue_Clear(&heap->youngWeakRefQueue);
+        heap->csetTable[rescuedReg] = HELIX_CSET_YOUNG;
+        HelixRegion_SetCyclePinMask(&heap->regions[rescuedReg],
+                                    HELIX_CYCLE_PIN_YOUNG);
+        for (uint32_t k = 0U; k < deadHumSpan; k++) {
+            heap->csetTable[deadHumHead + k] = HELIX_CSET_YOUNG_EAGER_LEAF;
+        }
+        for (uint32_t k = 0U; k < deadMedSpan; k++) {
+            heap->csetTable[deadMedHead + k] = HELIX_CSET_YOUNG_EAGER_LEAF;
+        }
+        for (uint32_t k = 0U; k < liveHumSpan; k++) {
+            heap->csetTable[liveHumHead + k] = HELIX_CSET_YOUNG_EAGER_LEAF;
+        }
+        HelixRegion_ClearFlag(&heap->regions[deadHumHead],
+                              HELIX_REGION_FLAG_LEAF_HIT);
+        HelixRegion_ClearFlag(&heap->regions[deadMedHead],
+                              HELIX_REGION_FLAG_LEAF_HIT);
+        HelixRegion_SetFlag(&heap->regions[liveHumHead],
+                            HELIX_REGION_FLAG_LEAF_HIT);
+
+        helix_rescuePinnedCSetRegionsSTW(heap, HELIX_CSET_YOUNG, NULL,
+                                         committed);
+
+        // Critical F1 invariant: neither dead span received `LEAF_HIT`!
+        assert(!HelixRegion_HasFlag(&heap->regions[deadHumHead],
+                                    HELIX_REGION_FLAG_LEAF_HIT));
+        assert(!HelixRegion_HasFlag(&heap->regions[deadMedHead],
+                                    HELIX_REGION_FLAG_LEAF_HIT));
+        assert(!HelixWorkQueue_IsEmpty(&heap->youngWeakRefQueue));
+
+        // Drain deferred weak queue: dead referents cleared, live preserved.
+        helix_workerYoungWeakProc(heap);
+        assert(HelixWorkQueue_IsEmpty(&heap->youngWeakRefQueue));
+
+        TestWeakRef *wrDH = (TestWeakRef *)helixLoadRef(&test161Roots[0]);
+        TestQueuedRef *srDM = (TestQueuedRef *)helixLoadRef(&test161Roots[1]);
+        TestWeakRef *wrLH = (TestWeakRef *)helixLoadRef(&test161Roots[2]);
+        void *liveHumPtr = helixLoadRef(&test161Roots[3]);
+        assert(HelixSlot_Load(&wrDH->referent, false, memory_order_relaxed) ==
+               0U);
+        assert(HelixSlot_Load(&srDM->referent, false, memory_order_relaxed) ==
+               0U);
+        assert(HelixSlot_Load(&wrLH->referent, false, memory_order_relaxed) ==
+               (uintptr_t)liveHumPtr);
+
+        // Disarm temporary CSet tags before releasing STW.
+        heap->csetTable[rescuedReg] = HELIX_CSET_NONE;
+        HelixRegion_ClearCyclePinMask(&heap->regions[rescuedReg],
+                                      HELIX_CYCLE_PIN_YOUNG);
+        for (uint32_t k = 0U; k < deadHumSpan; k++) {
+            heap->csetTable[deadHumHead + k] = HELIX_CSET_NONE;
+        }
+        for (uint32_t k = 0U; k < deadMedSpan; k++) {
+            heap->csetTable[deadMedHead + k] = HELIX_CSET_NONE;
+        }
+        for (uint32_t k = 0U; k < liveHumSpan; k++) {
+            heap->csetTable[liveHumHead + k] = HELIX_CSET_NONE;
+        }
+        HelixRegion_ClearFlag(&heap->regions[liveHumHead],
+                              HELIX_REGION_FLAG_LEAF_HIT);
+        atomic_store_explicit(&heap->clearSoftReferences, savedClearSoft,
+                              memory_order_relaxed);
+        HelixSynchronizer_Release(true);
+
+        // End-to-end Young GC reclaims both dead spans directly in Young with 0
+        // Old GCs while preserving `wrLiveHum` + dirty Old/Survivor card and
+        // passing `HelixVerify_CheckSTW`.
+        uint64_t oldBefore =
+            atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
+        uint64_t spansBefore = atomic_load_explicit(
+            &heap->youngEagerLeafReclaimedSpans, memory_order_acquire);
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(heap, true));
+        assert(atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) ==
+               oldBefore);
+        assert(atomic_load_explicit(&heap->youngEagerLeafReclaimedSpans,
+                                    memory_order_acquire) >= spansBefore + 2U);
+        wrLH = (TestWeakRef *)helixLoadRef(&test161Roots[2]);
+        liveHumPtr = helixLoadRef(&test161Roots[3]);
+        assert(wrLH != NULL && liveHumPtr != NULL);
+        assert(HelixSlot_Load(&wrLH->referent, false, memory_order_acquire) ==
+               (uintptr_t)liveHumPtr);
+
+        memset(test161Roots, 0, sizeof(test161Roots));
+    }
+
+    // 2. Exact-trace pinned Young only (`csetCount == 0`,
+    //    `youngPinnedProbeCount == 0`, `youngEagerLeafProbeCount == 0`,
+    //    `youngPinnedTraceCount == 1`): MUST NOT take the early-skip path;
+    //    must trace live objects, clear WeakRef to dead sibling, prune dead
+    //    siblings in F2a, and pass `HelixVerify_CheckSTW`.
+    {
+        HelixCollector_CollectFullSTW(heap, true, false);
+        uint32_t pinReg = UINT32_MAX;
+        test161PopulateExactTraceOnly(medBytes, &pinReg);
+        scrubStackFrame();
+
+        uint64_t ygcBefore =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_acquire);
+        uint64_t skipsBefore = atomic_load_explicit(
+            &heap->consecutiveYoungSkips, memory_order_acquire);
+        assert(HelixCollector_CollectYoung(heap, true));
+        assert(atomic_load_explicit(&heap->youngGcCount,
+                                    memory_order_acquire) == ygcBefore + 1ULL);
+        assert(atomic_load_explicit(&heap->consecutiveYoungSkips,
+                                    memory_order_acquire) == skipsBefore);
+
+        uintptr_t pWord =
+            atomic_load_explicit(&test161Roots[0], memory_order_acquire);
+        assert(pWord > 4U);
+        TestNode *live = (TestNode *)(pWord - 4U);
+        assert(live->id == 16101ULL);
+        TestWeakRef *wr = (TestWeakRef *)HelixSlot_Load(&live->next, false,
+                                                        memory_order_acquire);
+        assert(wr != NULL);
+        assert(HelixSlot_Load(&wr->referent, false, memory_order_acquire) ==
+               0U);
+        assert(atomic_load_explicit(&heap->regions[pinReg].bitmapState,
+                                    memory_order_acquire) == HELIX_BM_FULL);
+        assert(HelixBitmap_Test(&heap->allocBitmap,
+                                HelixHeap_GranuleIndex(heap, (uintptr_t)live)));
+        assert(!HelixBitmap_Test(
+            &heap->allocBitmap,
+            HelixHeap_GranuleIndex(heap, test161SavedDeadAddrs[0])));
+        assert(!HelixBitmap_Test(
+            &heap->allocBitmap,
+            HelixHeap_GranuleIndex(heap, test161SavedDeadAddrs[1])));
+
+        memset(test161Roots, 0, sizeof(test161Roots));
+    }
+
+    // 3. Single-enqueue WeakRef dedup & micro-Young `< 64` threshold:
+    //    40 surviving Young WeakRefs (`32 < 40 < 64`) pointing to 40 dead Eden
+    //    objects MUST NOT double-enqueue as `80 >= 64` and bail out of
+    //    single-STW micro-Young; all 40 clear cleanly and `youngWeakRefQueue`
+    //    ends empty.
+    {
+        HelixCollector_CollectFullSTW(heap, true, false);
+        test161Populate40WeakRefs();
+        scrubStackFrame();
+
+        // Prime micro-Young preconditions so `!callerIsMutator` enters the
+        // single-STW fast path where `CountAtLeast(&youngWeakRefQueue, 64U)` is
+        // directly tested.
+        if (atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed) <
+            4ULL) {
+            atomic_store_explicit(&heap->youngGcCount, 4ULL,
+                                  memory_order_relaxed);
+        }
+        atomic_store_explicit(&heap->youngMicroStwCooldown, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->youngMicroStwBailStreak, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->youngSurvivalPermille, 5ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->youngSurvivalPeakPermille, 10ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->lastYoungCycleCardsScanned, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->lastYoungCopiedBytes, 0ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->youngPinnedRootCount, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->youngPinnedRootOverflow, false,
+                              memory_order_relaxed);
+
+        uint64_t ycBefore3 =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_acquire);
+        uint64_t microBefore = atomic_load_explicit(
+            &heap->youngMicroStwCompletedCount, memory_order_acquire);
+        uint64_t bailBefore = atomic_load_explicit(
+            &heap->youngMicroStwBailoutCount, memory_order_acquire);
+        test158WaitForBgYoungGc(ycBefore3);
+        assert(HelixWorkQueue_IsEmpty(&heap->youngWeakRefQueue));
+        assert(atomic_load_explicit(&heap->youngMicroStwCompletedCount,
+                                    memory_order_acquire) ==
+               microBefore + 1ULL);
+        assert(atomic_load_explicit(&heap->youngMicroStwBailoutCount,
+                                    memory_order_acquire) == bailBefore);
+
+        ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&test161Roots[0]);
+        assert(arr != NULL);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(arr + 1);
+        for (int i = 0; i < 40; i++) {
+            TestWeakRef *wr = (TestWeakRef *)helixLoadRef(&slots[i]);
+            assert(wr != NULL);
+            assert(HelixSlot_Load(&wr->referent, false, memory_order_acquire) ==
+                   0U);
+        }
+        memset(test161Roots, 0, sizeof(test161Roots));
+    }
+
+    // 4. Verifier negative/positive check for `Old -> YOUNG_EAGER` dirty card
+    //    and `WeakSlot -> dead YOUNG_EAGER_LEAF` at
+    //    `HELIX_VERIFY_FINISH_YOUNG`.
+    {
+        HelixCollector_CollectFullSTW(heap, true, false);
+        ArrayHeader *oldHolder = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, medBytes / sizeof(HelixRef_t), sizeof(HelixRef_t));
+        assert(oldHolder != NULL);
+        uint32_t oldR = HelixHeap_RegionIndex(heap, (uintptr_t)oldHolder);
+        assert((HelixRegionState)atomic_load_explicit(
+                   &heap->regions[oldR].state, memory_order_acquire) ==
+               HELIX_REGION_OLD);
+        assert(!HelixRegion_HasFlag(&heap->regions[oldR],
+                                    HELIX_REGION_FLAG_YOUNG_EAGER));
+        helixStoreRef(&test161Roots[0], oldHolder);
+
+        ArrayHeader *eagerHum = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, humBytes, 1U);
+        assert(eagerHum != NULL);
+        uint32_t ehR = HelixHeap_RegionIndex(heap, (uintptr_t)eagerHum);
+        assert(HelixRegion_HasFlag(&heap->regions[ehR],
+                                   HELIX_REGION_FLAG_YOUNG_EAGER));
+        HelixAtomicRef_t *hSlots = (HelixAtomicRef_t *)(oldHolder + 1);
+        helixStoreRef(&hSlots[0], eagerHum);
+        size_t slotCard = HelixHeap_CardIndex(heap, (uintptr_t)&hSlots[0]);
+
+        void *weakSlotBuf[1] = {(void *)eagerHum};
+        assert(HelixHeap_RegisterWeakSlots(heap, weakSlotBuf, 1U));
+        HelixSynchronizer_AcquireBlocking(true);
+        uint8_t savedCard = heap->cardTable[slotCard];
+        assert(savedCard != HELIX_CARD_CLEAN);
+        const char *reason = NULL;
+        assert(HelixVerify_CheckSTWEx(heap, HELIX_VERIFY_FINISH_YOUNG,
+                                      HELIX_CSET_NONE, 0U, false, &reason));
+
+        // Artificially clear `Old -> YOUNG_EAGER` card: verifier MUST catch it!
+        heap->cardTable[slotCard] = HELIX_CARD_CLEAN;
+        reason = NULL;
+        assert(!HelixVerify_CheckSTWEx(heap, HELIX_VERIFY_FINISH_YOUNG,
+                                       HELIX_CSET_NONE, 0U, false, &reason));
+        assert(reason != NULL && strstr(reason, "Old->Young") != NULL);
+
+        // Restore card: verifier MUST pass again!
+        heap->cardTable[slotCard] = savedCard;
+        reason = NULL;
+        assert(HelixVerify_CheckSTWEx(heap, HELIX_VERIFY_FINISH_YOUNG,
+                                      HELIX_CSET_NONE, 0U, false, &reason));
+
+        // WeakSlot dangling into dead `HELIX_CSET_YOUNG_EAGER_LEAF` span
+        // (unpinned & no `LEAF_HIT`): verifier MUST catch it!
+        uint32_t ehHead = HelixHeap_SpanHeadId(heap, ehR);
+        uint32_t ehSpan = HelixHeap_SpanLength(heap, ehHead);
+        for (uint32_t k = 0U; k < ehSpan; k++) {
+            heap->csetTable[ehHead + k] = HELIX_CSET_YOUNG_EAGER_LEAF;
+        }
+        HelixRegion_ClearFlag(&heap->regions[ehHead],
+                              HELIX_REGION_FLAG_LEAF_HIT);
+        reason = NULL;
+        assert(!HelixVerify_CheckSTWEx(heap, HELIX_VERIFY_FINISH_YOUNG,
+                                       HELIX_CSET_YOUNG, HELIX_CYCLE_PIN_YOUNG,
+                                       false, &reason));
+        assert(reason != NULL && strstr(reason, "YOUNG_EAGER_LEAF") != NULL);
+
+        // Stamp `LEAF_HIT` -> verifier passes, then clean up!
+        HelixRegion_SetFlag(&heap->regions[ehHead], HELIX_REGION_FLAG_LEAF_HIT);
+        reason = NULL;
+        assert(HelixVerify_CheckSTWEx(heap, HELIX_VERIFY_FINISH_YOUNG,
+                                      HELIX_CSET_YOUNG, HELIX_CYCLE_PIN_YOUNG,
+                                      false, &reason));
+        for (uint32_t k = 0U; k < ehSpan; k++) {
+            heap->csetTable[ehHead + k] = HELIX_CSET_NONE;
+        }
+        HelixRegion_ClearFlag(&heap->regions[ehHead],
+                              HELIX_REGION_FLAG_LEAF_HIT);
+        HelixSynchronizer_Release(true);
+        HelixHeap_UnregisterWeakSlots(heap, weakSlotBuf);
+
+        memset(test161Roots, 0, sizeof(test161Roots));
+    }
+
+    scalanative_GC_remove_roots((void *)test161Roots,
+                                (void *)(test161Roots + 8));
+    atomic_store_explicit(&heap->verifyEnabled, savedVerify,
+                          memory_order_release);
+    HelixCollector_CollectFullSTW(heap, true, false);
+    printf("  [Test 161] PASS (Rescued-region WeakRef non-resurrection, "
+           "exact-trace-only Young non-skip, single-enqueue micro-Young dedup "
+           "& Old->YOUNG_EAGER / WeakSlot verifier checks OK)\n");
+}

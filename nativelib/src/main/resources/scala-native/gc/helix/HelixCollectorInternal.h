@@ -570,10 +570,13 @@ static inline void visitObjectPreciseSlotsRangeWithHeader(
                     uint8_t targetCSet = atomic_load_explicit(
                         (_Atomic(uint8_t) *)&heap->csetTable[targetR],
                         memory_order_acquire);
+                    YoungSlotCtx *yctx = (YoungSlotCtx *)ctx;
                     if (targetCSet == HELIX_CSET_YOUNG ||
                         HelixHeap_IsYoungPinnedCSet(targetCSet) ||
-                        targetCSet == HELIX_CSET_YOUNG_EAGER_LEAF) {
-                        YoungSlotCtx *yctx = (YoungSlotCtx *)ctx;
+                        targetCSet == HELIX_CSET_YOUNG_EAGER_LEAF ||
+                        UNLIKELY(targetCSet == HELIX_CSET_OLD && yctx != NULL &&
+                                 yctx->oldGroupEvacActive &&
+                                 yctx->fromEvacuatedCopy)) {
                         if (yctx != NULL && yctx->youngWeakStack != NULL) {
                             HelixLocalStack_Push(yctx->youngWeakStack,
                                                  (void *)obj);

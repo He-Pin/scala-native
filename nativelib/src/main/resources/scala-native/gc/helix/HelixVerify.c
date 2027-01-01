@@ -620,6 +620,9 @@ typedef struct VerifyGraphCtx {
     bool srcYoungPinTenuring;
     bool checkOldToYoungCards;
     bool inExactRootSection;
+    bool abortOnFail;
+    bool failed;
+    const char *failReason;
     const char *seedSource;
     uint64_t *visitedWords;
     size_t visitedGranules;
@@ -633,7 +636,7 @@ static void verifyGraphInit(VerifyGraphCtx *gctx, HelixHeap *heap,
                             HelixVerifyPhase phase, uint8_t csetTag,
                             uint8_t pinDomainMask, uint32_t committed,
                             size_t committedGranules, bool oldBmValid,
-                            bool oldReclaimedEver) {
+                            bool oldReclaimedEver, bool abortOnFail) {
     gctx->heap = heap;
     gctx->phase = phase;
     gctx->csetTag = csetTag;
@@ -646,6 +649,9 @@ static void verifyGraphInit(VerifyGraphCtx *gctx, HelixHeap *heap,
     gctx->srcYoungPinTenuring = false;
     gctx->checkOldToYoungCards = (phase == HELIX_VERIFY_FINISH_YOUNG);
     gctx->inExactRootSection = false;
+    gctx->abortOnFail = abortOnFail;
+    gctx->failed = false;
+    gctx->failReason = NULL;
     gctx->seedSource = "none";
     size_t words = (committedGranules + 63U) >> 6;
     gctx->visitedWords = words > 0U ? (uint64_t *)HelixFootprint_Calloc(
@@ -1114,7 +1120,9 @@ static void verifySlotVisitor(HelixHeap *heap, void *slot, bool isWideSlot,
     }
     if (gctx->checkOldToYoungCards &&
         (gctx->srcState == HELIX_REGION_OLD || gctx->srcYoungPinTenuring) &&
-        !gctx->srcIsLeaf && isYoungRegionState(dstSt)) {
+        !gctx->srcIsLeaf &&
+        (isYoungRegionState(dstSt) ||
+         HelixRegion_HasFlag(dr, HELIX_REGION_FLAG_YOUNG_EAGER))) {
         size_t srcCard = HelixHeap_CardIndex(heap, (uintptr_t)slot);
         bool dirty = (heap->cardTable[srcCard] != HELIX_CARD_CLEAN);
         if (!dirty &&
@@ -1134,6 +1142,12 @@ static void verifySlotVisitor(HelixHeap *heap, void *slot, bool isWideSlot,
             dirty = (heap->oldGroupDrainCards[srcCard] != HELIX_CARD_CLEAN);
         }
         if (!dirty) {
+            if (!gctx->abortOnFail) {
+                gctx->failed = true;
+                gctx->failReason =
+                    "missing Old->Young dirty card at Finish-Young";
+                return;
+            }
             verifyPrintSlotDiag(heap, gctx, slot, isWideSlot, owner, val, dstR,
                                 dstSt, th);
             verifyFail(pName, "missing Old->Young dirty card at Finish-Young",
@@ -2572,6 +2586,32 @@ HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                 weakErrB = wv;
                 break;
             }
+            if (phase == HELIX_VERIFY_FINISH_YOUNG &&
+                heap->csetTable[wR] == HELIX_CSET_YOUNG_EAGER_LEAF) {
+                uint32_t headId = HelixHeap_SpanHeadId(heap, wR);
+                uint32_t span = HelixHeap_SpanLength(heap, headId);
+                if (!HelixHeap_IsYoungEagerSpanPinned(heap, headId, span,
+                                                      memory_order_relaxed) &&
+                    !HelixRegion_HasFlag(&heap->regions[headId],
+                                         HELIX_REGION_FLAG_LEAF_HIT)) {
+                    weakErr = "WeakSlot dangling into dead YOUNG_EAGER_LEAF "
+                              "span";
+                    weakErrA = (uintptr_t)&wSlots[wi];
+                    weakErrB = wv;
+                    break;
+                }
+            }
+            if (phase == HELIX_VERIFY_FINISH_YOUNG &&
+                heap->csetTable[wR] == HELIX_CSET_YOUNG_PINNED &&
+                !HelixRegion_IsTransientOrCyclePinned(wReg,
+                                                      HELIX_CYCLE_PIN_YOUNG) &&
+                !HelixBitmap_Test(&heap->youngPinLiveBitmap,
+                                  HelixHeap_GranuleIndex(heap, wv))) {
+                weakErr = "WeakSlot dangling into dead YOUNG_PINNED object";
+                weakErrA = (uintptr_t)&wSlots[wi];
+                weakErrB = wv;
+                break;
+            }
             uintptr_t wh = HelixObject_LoadHeaderAcquire((Object *)wv);
             if (HelixObject_IsForwardedWord(wh) && otherDomainEvacActive &&
                 (csetTag == HELIX_CSET_NONE ||
@@ -2689,6 +2729,32 @@ HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                 srErrB = sv;
                 break;
             }
+            if (phase == HELIX_VERIFY_FINISH_YOUNG &&
+                heap->csetTable[sR] == HELIX_CSET_YOUNG_EAGER_LEAF) {
+                uint32_t headId = HelixHeap_SpanHeadId(heap, sR);
+                uint32_t span = HelixHeap_SpanLength(heap, headId);
+                if (!HelixHeap_IsYoungEagerSpanPinned(heap, headId, span,
+                                                      memory_order_relaxed) &&
+                    !HelixRegion_HasFlag(&heap->regions[headId],
+                                         HELIX_REGION_FLAG_LEAF_HIT)) {
+                    srErr = "StableRef missing LEAF_HIT on YOUNG_EAGER_LEAF "
+                            "span";
+                    srErrA = (uintptr_t)&blk->slots[sIdx];
+                    srErrB = sv;
+                    break;
+                }
+            }
+            if (phase == HELIX_VERIFY_FINISH_YOUNG &&
+                heap->csetTable[sR] == HELIX_CSET_YOUNG_PINNED &&
+                !HelixRegion_IsTransientOrCyclePinned(sReg,
+                                                      HELIX_CYCLE_PIN_YOUNG) &&
+                !HelixBitmap_Test(&heap->youngPinLiveBitmap,
+                                  HelixHeap_GranuleIndex(heap, sv))) {
+                srErr = "StableRef missing youngPinLiveBitmap on YOUNG_PINNED";
+                srErrA = (uintptr_t)&blk->slots[sIdx];
+                srErrB = sv;
+                break;
+            }
             uintptr_t sh = HelixObject_LoadHeaderAcquire((Object *)sv);
             if (HelixObject_IsForwardedWord(sh) && otherDomainEvacActive &&
                 (csetTag == HELIX_CSET_NONE ||
@@ -2792,7 +2858,8 @@ HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
     size_t committedGranules = HelixHeap_CommittedGranules(heap);
     VerifyGraphCtx gctx;
     verifyGraphInit(&gctx, heap, phase, csetTag, pinDomainMask, committed,
-                    committedGranules, oldBmValid, oldReclaimedEver);
+                    committedGranules, oldBmValid, oldReclaimedEver,
+                    abortOnFail);
 
     HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
     // 5a. Seed from exact managed TLS GC slots (`strictExact = true`).
@@ -2831,7 +2898,7 @@ HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
     //     (precise slots + conservative raw fields + live ObjectTracer VT
     //     stacks).
     gctx.seedSource = "heapSlot";
-    while (gctx.count > 0U) {
+    while (gctx.count > 0U && !gctx.failed) {
         Object *obj = gctx.stack[--gctx.count];
         uintptr_t addr = (uintptr_t)obj;
         uint32_t srcR = HelixHeap_RegionIndex(heap, addr);
@@ -2844,10 +2911,19 @@ HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         visitObjectPreciseSlotsRange(heap, obj, 0U, UINTPTR_MAX, true,
                                      HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                      verifySlotVisitor, &gctx);
+        if (gctx.failed) {
+            break;
+        }
         helix_scanObjectConservativeFields(
             heap, obj, /*pinRegions=*/false, /*allowObjectTracer=*/true,
             /*skipAboveTams=*/false, HELIX_ROOT_FILTER_ALL, -1,
             verifyConservativeRootCb, &gctx);
+    }
+
+    if (gctx.failed) {
+        const char *reason = gctx.failReason;
+        verifyGraphDestroy(&gctx);
+        return verifyReportFail(abortOnFail, outReason, pName, reason, 0U, 0U);
     }
 
     verifyGraphDestroy(&gctx);

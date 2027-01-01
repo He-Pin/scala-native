@@ -4119,9 +4119,13 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
     yAbortObj = (TestNode *)helixLoadRef(&uYoungAbortRoot);
     yWeakToOld = (TestWeakRef *)helixLoadRef(&uYoungWeakToOldRoot);
 
-    // Place yElem at index 1100 (~8.8 KiB = 17 cards into oldBigArr!).
+    // Place yElem at index 1100 (~8.8 KiB = 17 cards into oldBigArr!), and
+    // point oldWeak -> yElem so A2b exercises a Young-targeting WeakReference
+    // evacuated across Window-B (single-enqueued by Step 2).
     HelixAtomicRef_t *bigElems = (HelixAtomicRef_t *)(oldBigArr + 1);
     helixStoreRef(&bigElems[1100], yElem);
+    HelixSlot_Store(HelixObject_ReferentSlot((Object *)oldWeak), false,
+                    (uintptr_t)yElem, memory_order_release);
     HelixSlot_Store(HelixObject_ReferentSlot((Object *)yWeakToOld), false,
                     (uintptr_t)oldNode, memory_order_release);
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
@@ -4209,8 +4213,9 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
                           HELIX_EVAC_NORMAL, memory_order_seq_cst);
 
     // A2b. Window-B mutator LVB Old copy while HELIX_EVAC_ACTIVE_YOUNG is set:
-    // evacuating oldWeak must enqueue onto BOTH oldLvbCopyQueue AND
-    // youngWorkQueue (plus youngWeakRefQueue for oldWeak) and dirty cardTable!
+    // evacuating oldWeak enqueues onto BOTH oldLvbCopyQueue AND youngWorkQueue
+    // (single-enqueue dedup: Step 2 drains youngWorkQueue and enqueues
+    // oldWeakCopy onto youngWeakRefQueue once) and dirties cardTable!
     HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
     HelixWorkQueue_Clear(&helixHeap.youngWeakRefQueue);
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, currentMutatorThread);
@@ -4221,6 +4226,11 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, currentMutatorThread);
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.oldLvbCopyQueue));
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
+    assert(HelixWorkQueue_IsEmpty(&helixHeap.youngWeakRefQueue));
+    atomic_store_explicit(&helixHeap.youngCardCursor, 0U, memory_order_release);
+    helixHeap.youngCardLimit = 0U;
+    HelixCollector_ExecuteWorkerTask(&helixHeap, 0, HELIX_TASK_YOUNG_EVAC);
+    assert(HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWeakRefQueue));
 
     HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);

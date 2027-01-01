@@ -698,7 +698,11 @@ run_lean_2b_pin() {
     "HelixPinRescue.cold_start_respects_nursery_and_calibration_cap" \
     "HelixPinRescue.plab_slack_bounds_and_dual_pool_headroom" \
     "HelixPinRescue.cold_start_near_cap_zero_evac_abort" \
-    "HelixPinRescue.legacy_12g_cold_start_and_tiny_slack_counterexample"
+    "HelixPinRescue.legacy_12g_cold_start_and_tiny_slack_counterexample" \
+    "HelixPinRescue.rescued_region_weak_referent_never_stamps_leaf_hit_or_pin" \
+    "HelixPinRescue.broken_rescue_all_refs_mode_resurrects_dead_young_eager_counterexample" \
+    "HelixPinRescue.post_conc_weak_window_b_drain_clears_residual_weak_ref" \
+    "HelixPinRescue.broken_missing_post_window_b_weak_drain_dangles_counterexample"
 }
 
 run_lean_2c_delta() {
