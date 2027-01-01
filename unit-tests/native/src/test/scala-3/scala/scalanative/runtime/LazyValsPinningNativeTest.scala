@@ -151,4 +151,92 @@ class LazyValsPinningNativeTest {
       )
     }
   }
+
+  private final class IndependentFieldsDeadlockTestHolder {
+    lazy val inner: Int = 12345
+
+    lazy val outer: Int = {
+      // Classic Scala 2 `this.synchronized` deadlock pattern: initializing
+      // `outer` awaits another thread reading an independent lazy val `inner`
+      // on the SAME object instance (`this`). Under unified per-field LazyVals
+      // this MUST complete without deadlock.
+      var observed = 0
+      val worker = new Thread(() => {
+        observed = inner
+      })
+      worker.setDaemon(true)
+      worker.start()
+      worker.join(10000L)
+      assertFalse(
+        "Worker reading independent sibling lazy val deadlocked",
+        worker.isAlive()
+      )
+      observed + 1
+    }
+  }
+
+  private final class ExceptionRollbackHolder(failGate: CountDownLatch) {
+    val attempts = new AtomicInteger(0)
+
+    lazy val flakyInt: Int = {
+      val n = attempts.incrementAndGet()
+      failGate.countDown()
+      if (n == 1) {
+        // Hold briefly so waiters escalate `1 -> 2` before rollback `2 -> 0`
+        Thread.sleep(5L)
+        throw new IllegalStateException("expected first-attempt failure")
+      }
+      777
+    }
+  }
+
+  @Test def independentSiblingLazyValsOnSameObjectNeverDeadlock(): Unit = {
+    if (!LinktimeInfo.isMultithreadingEnabled) return
+    val holder = new IndependentFieldsDeadlockTestHolder()
+    assertEquals(12346, holder.outer)
+    assertEquals(12345, holder.inner)
+  }
+
+  @Test def contendedExceptionRollbackWakesAllWaitersAndRecovers(): Unit = {
+    if (!LinktimeInfo.isMultithreadingEnabled) return
+    var round = 0
+    while (round < 20) {
+      val gate = new CountDownLatch(1)
+      val holder = new ExceptionRollbackHolder(gate)
+      val workers = 4
+      val done = new CountDownLatch(workers)
+      val successes = new AtomicInteger(0)
+      val failures = new AtomicInteger(0)
+      val threads = scala.Array.tabulate(workers) { wid =>
+        val t = new Thread(() => {
+          try {
+            if (wid > 0) gate.await()
+            val v = holder.flakyInt
+            if (v == 777) {
+              successes.incrementAndGet()
+              ()
+            }
+          } catch {
+            case _: IllegalStateException =>
+              failures.incrementAndGet()
+              ()
+          } finally {
+            done.countDown()
+          }
+        })
+        t.setDaemon(true)
+        t.start()
+        t
+      }
+      assertTrue(
+        s"Contended exception rollback waiters timed out on round $round",
+        done.await(10L, java.util.concurrent.TimeUnit.SECONDS)
+      )
+      threads.foreach(_.join(5000L))
+      assertEquals(1, failures.get())
+      assertEquals(workers - 1, successes.get())
+      assertEquals(777, holder.flakyInt)
+      round += 1
+    }
+  }
 }

@@ -230,6 +230,7 @@ GTFAST_LEAN_SPEC="$FORMAL_DIR/HelixGreenTeaFastPath.lean"
 GTFAST_TLA_SPEC="$FORMAL_DIR/HelixGreenTeaFastPath.tla"
 GTFAST_TLA_CFG="$FORMAL_DIR/HelixGreenTeaFastPath.cfg"
 ELASTIC_LEAN_SPEC="$FORMAL_DIR/HelixElasticPacing.lean"
+LAZYVALS_LEAN_SPEC="$FORMAL_DIR/HelixLazyVals.lean"
 ELASTIC_TLA_SPEC="$FORMAL_DIR/HelixElasticPacing.tla"
 ELASTIC_TLA_CFG="$FORMAL_DIR/HelixElasticPacing.cfg"
 LOOPVER_TLA_SPEC="$FORMAL_DIR/HelixLoopVersioning.tla"
@@ -835,9 +836,26 @@ run_lean_2g_elastic() {
     "Lean 4 Elastic Pacing proof PASSED (zero sorry, constructive Core/Std axioms only)."
 }
 
+run_lean_2h_lazyvals() {
+  verify_lean_spec \
+    "=== [2h/5] Lean 4 Unbounded Unified LazyVals Deadlock-Freedom & Lost-Wakeup Proof (HelixLazyVals.lean) ===" \
+    "0" \
+    "$LAZYVALS_LEAN_SPEC" \
+    "Lean 4 Unified LazyVals proof PASSED (zero sorry, constructive Core/Std axioms only)." \
+    "HelixLazyVals.unified_v1_v2_state_bijection" \
+    "HelixLazyVals.state_encode_decode_roundtrip" \
+    "HelixLazyVals.lazyvals_reachable_safe" \
+    "HelixLazyVals.no_stranded_waiters_after_wake" \
+    "HelixLazyVals.acyclic_wait_graph_deadlock_free" \
+    "HelixLazyVals.scala2_this_sync_deadlock_counterexample" \
+    "HelixLazyVals.contended_exception_rollback_and_collision_witness" \
+    "HelixLazyVals.broken_missing_unmanaged_gc_deadlock_counterexample" \
+    "HelixLazyVals.broken_missing_dekker_lost_wakeup_counterexample"
+}
+
 if [[ "$MODE" == "lean-only" ]]; then
-  ALL_LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta run_lean_2d_barriers run_lean_2e_srq run_lean_2f_gtfast run_lean_2g_elastic)
-  ALL_LEAN_KEYS=(safety:HelixConcurrentGC workspan:HelixWorkSpan pin:HelixPinRescue delta:HelixDeltaDemotion barriers:HelixBarrierSoundness srq:HelixSuperRegionQuads gtfast:HelixGreenTeaFastPath elastic:HelixElasticPacing)
+  ALL_LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta run_lean_2d_barriers run_lean_2e_srq run_lean_2f_gtfast run_lean_2g_elastic run_lean_2h_lazyvals)
+  ALL_LEAN_KEYS=(safety:HelixConcurrentGC workspan:HelixWorkSpan pin:HelixPinRescue delta:HelixDeltaDemotion barriers:HelixBarrierSoundness srq:HelixSuperRegionQuads gtfast:HelixGreenTeaFastPath elastic:HelixElasticPacing lazyvals:HelixLazyVals)
   LEAN_FUNCS=()
   if [[ -n "$LEAN_FILTER" ]]; then
     _lf_lc="$(printf '%s' "$LEAN_FILTER" | tr '[:upper:]' '[:lower:]')"
@@ -1617,6 +1635,7 @@ if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
   run_lean_2e_srq
   run_lean_2f_gtfast
   run_lean_2g_elastic
+  run_lean_2h_lazyvals
   run_stage_3_workspan
   run_stage_4_pacing
   run_stage_4b_roofline
@@ -1694,6 +1713,7 @@ else
   register_dag_task "2e_lean_srq"        33 1 0 run_lean_2e_srq
   register_dag_task "2f_lean_gtfast"     33 1 0 run_lean_2f_gtfast
   register_dag_task "2g_lean_elastic"    33 1 0 run_lean_2g_elastic
+  register_dag_task "2h_lean_lazyvals"   33 1 0 run_lean_2h_lazyvals
   register_dag_task "3_workspan_z3"      26 1 0 run_stage_3_workspan
   register_dag_task "4_pacing_des"       28 "$PACING_WEIGHT" 0 run_stage_4_pacing
   register_dag_task "4b_roofline"        27 1 0 run_stage_4b_roofline

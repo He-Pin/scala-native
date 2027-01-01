@@ -137,6 +137,7 @@ KERNELS=(
   "young_pinned_exact_trace_dpor.c"
   "recompute_perm_pin_dpor.c"
   "full_stw_cset_dekker_dpor.c"
+  "lazyvals_wait_wake_dpor.c"
 )
 if [[ "${#KERNELS[@]}" -eq 0 ]]; then
   echo "ERROR: KERNELS list is empty (vacuous GenMC configuration)!" >&2
@@ -671,6 +672,7 @@ for model in "${PARSED_MODELS[@]}"; do
     register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "satb_ragged_handshake_dpor.c (RC11 release/acquire SB)" "satb_ragged_handshake_dpor.c" 0 -- -DHELIX_GENMC_BROKEN_ACQREL_MODEL=1
     register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "old_live_verified_card_dpor.c (RC11 release/acquire SB)" "old_live_verified_card_dpor.c" 0 -- -DHELIX_GENMC_BROKEN_ACQREL_MODEL=1
     register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "racing_pin_cset_dpor.c (RC11 release/acquire SB)" "racing_pin_cset_dpor.c" 0 -- -DHELIX_GENMC_BROKEN_ACQREL_MODEL=1
+    register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "lazyvals_wait_wake_dpor.c (RC11 relaxed payload race)" "lazyvals_wait_wake_dpor.c" 0 -- -DHELIX_GENMC_BROKEN_PAYLOAD_ORDER=1
   fi
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "termination_rendezvous_dpor.c (relaxed workingWorkers)" "termination_rendezvous_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_RELAXED_MODEL=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "separate_lockword_evac_dpor.c (relaxed To-Space handoff)" "separate_lockword_evac_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_RELAXED_HANDOFF=1
