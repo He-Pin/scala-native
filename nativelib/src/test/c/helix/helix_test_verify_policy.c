@@ -24929,3 +24929,285 @@ void test_micro_young_stw_fastpath_and_ultra_ephemeral_runway(void) {
            "& micro-Young single-STW completion + exp-backoff bailout/resume "
            "+ split TLAB cap OK)\n");
 }
+
+static _Atomic(uintptr_t) test159OldHolderRoot = 0U;
+static _Atomic(uintptr_t) test159HumTargetRoot = 0U;
+static _Atomic(uintptr_t) test159ImmOffHeapRoot = 0U;
+static _Atomic(uintptr_t) test159ImmHumRoot = 0U;
+static uint64_t test159OffHeapSentinel = 0x1590CAFEULL;
+
+static NOINLINE void test159AllocOldHolder(void) {
+    TestNode *holder =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(holder != NULL);
+    holder->id = 15900ULL;
+    helixStoreRef(&test159OldHolderRoot, holder);
+}
+
+static NOINLINE uint32_t test159AllocEdenChild(void) {
+    TestNode *holder = (TestNode *)helixLoadRef(&test159OldHolderRoot);
+    assert(holder != NULL);
+    assert(
+        atomic_load_explicit(
+            &helixHeap
+                 .regions[HelixHeap_RegionIndex(&helixHeap, (uintptr_t)holder)]
+                 .state,
+            memory_order_relaxed) == HELIX_REGION_OLD);
+    TestNode *edenNode =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(edenNode != NULL);
+    edenNode->id = 15901ULL;
+    helixStoreRef((HelixAtomicRef_t *)&holder->next, edenNode);
+    return HelixHeap_RegionIndex(&helixHeap, (uintptr_t)edenNode);
+}
+
+static NOINLINE void test159ScrubStack(void) {
+    volatile uintptr_t pad[64];
+    for (size_t i = 0U; i < 64U; i++) {
+        pad[i] = 0U;
+    }
+    (void)pad[0];
+}
+
+static NOINLINE void test159AllocEdenDummy(void) {
+    TestNode *dummy =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(dummy != NULL);
+    dummy->id = 15999ULL;
+}
+
+static NOINLINE void test159AllocPartBObjects(Rtti *immRawPtrRtti) {
+    // Allocate a Humongous byte array (> 2 * regionSize to bypass Medium
+    // Super-Regions) so it resides in a dedicated
+    // `HELIX_REGION_HUMONGOUS_START` region free of
+    // `HELIX_REGION_FLAG_RAW_PTR`.
+    size_t humLen = (helixHeap.regionSize * 2U) + 1024U;
+    Object *humTarget =
+        (Object *)scalanative_GC_alloc_array(byteArrayRtti, humLen, 1U);
+    assert(humTarget != NULL);
+    helixStoreRef(&test159HumTargetRoot, humTarget);
+    uint32_t humRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)humTarget);
+    assert(atomic_load_explicit(&helixHeap.regions[humRIdx].state,
+                                memory_order_relaxed) ==
+           HELIX_REGION_HUMONGOUS_START);
+
+    Object *immOff = (Object *)scalanative_GC_alloc(
+        immRawPtrRtti, (size_t)immRawPtrRtti->size);
+    Object *immHum = (Object *)scalanative_GC_alloc(
+        immRawPtrRtti, (size_t)immRawPtrRtti->size);
+    assert(immOff != NULL && immHum != NULL);
+    immOff->fields[0] = (void *)&test159OffHeapSentinel;
+    immHum->fields[0] = (void *)humTarget;
+    helixStoreRef(&test159ImmOffHeapRoot, immOff);
+    helixStoreRef(&test159ImmHumRoot, immHum);
+}
+
+static NOINLINE void test159RefreshAndRegisterPartB(void) {
+    Object *immOff = (Object *)helixLoadRef(&test159ImmOffHeapRoot);
+    Object *immHum = (Object *)helixLoadRef(&test159ImmHumRoot);
+    Object *humTarget = (Object *)helixLoadRef(&test159HumTargetRoot);
+    assert(immOff != NULL && immHum != NULL && humTarget != NULL);
+    assert(
+        atomic_load_explicit(
+            &helixHeap
+                 .regions[HelixHeap_RegionIndex(&helixHeap, (uintptr_t)immOff)]
+                 .state,
+            memory_order_relaxed) == HELIX_REGION_OLD);
+    assert(
+        atomic_load_explicit(
+            &helixHeap
+                 .regions[HelixHeap_RegionIndex(&helixHeap, (uintptr_t)immHum)]
+                 .state,
+            memory_order_relaxed) == HELIX_REGION_OLD);
+    immOff->fields[0] = (void *)&test159OffHeapSentinel;
+    immHum->fields[0] = (void *)humTarget;
+    assert(HelixHeap_RegisterSpecialObject(&helixHeap, immOff));
+    assert(HelixHeap_RegisterSpecialObject(&helixHeap, immHum));
+}
+
+void test_uncompacted_pinned_eden_surv_and_immutable_raw_ptr_cache(void) {
+    printf("[Test 159] Uncompacted pinned-Eden Survivor isolation & immutable "
+           "raw-ptr O(1) Young-clean skip cache...\n");
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // Part A: Pin a freshly allocated Eden object (held via an exact OLD->Young
+    // reference so Young GC #2 does not conservatively stack/root-pin it) via a
+    // transient pin so its region transitions in-place `YOUNG ->
+    // YOUNG_SURVIVOR` with `HELIX_REGION_FLAG_UNCOMPACTED_SURV`. After
+    // unpinning, verify that the next Young GC (with `tenuringThreshold >= 2`)
+    // evacuates its survivor to compacted `age == 1` (`!UNCOMPACTED_SURV`)
+    // instead of `age == 2` / Old.
+    scalanative_GC_add_roots((void *)&test159OldHolderRoot,
+                             (void *)(&test159OldHolderRoot + 1));
+    uint8_t prevThresh = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                              memory_order_relaxed);
+    test159AllocOldHolder();
+    test159ScrubStack();
+    // Tenure `holder`'s conservatively pinned Young region in-place to OLD.
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 1U,
+                          memory_order_release);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 3U,
+                          memory_order_release);
+    uint32_t edenRIdx = test159AllocEdenChild();
+    test159ScrubStack();
+    assert(atomic_load_explicit(&helixHeap.regions[edenRIdx].state,
+                                memory_order_relaxed) == HELIX_REGION_YOUNG);
+    // Transiently pin the Eden region across Young GC #1 so it stays in place.
+    HelixRegion_AddTransientPin(&helixHeap.regions[edenRIdx]);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.regions[edenRIdx].state,
+                                memory_order_relaxed) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(HelixRegion_HasFlag(&helixHeap.regions[edenRIdx],
+                               HELIX_REGION_FLAG_UNCOMPACTED_SURV));
+    assert(atomic_load_explicit(&helixHeap.regions[edenRIdx].age,
+                                memory_order_relaxed) == 1U);
+
+    // Release the transient pin and scrub stack before Young GC #2.
+    HelixRegion_ReleaseTransientPin(&helixHeap.regions[edenRIdx]);
+    test159ScrubStack();
+    // Keep threshold >= 3 so compacted survivors land in Survivor age 1.
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 3U,
+                          memory_order_release);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    TestNode *holderCur = (TestNode *)helixLoadRef(&test159OldHolderRoot);
+    assert(holderCur != NULL && holderCur->id == 15900ULL);
+    TestNode *moved =
+        (TestNode *)helixLoadRef((HelixAtomicRef_t *)&holderCur->next);
+    assert(moved != NULL && moved->id == 15901ULL);
+    uint32_t dstRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)moved);
+    assert(dstRIdx != edenRIdx);
+    // Evacuated out of the uncompacted pinned-Eden region: must land in
+    // compacted `YOUNG_SURVIVOR` with `age == 1` and `!UNCOMPACTED_SURV`.
+    assert(atomic_load_explicit(&helixHeap.regions[dstRIdx].state,
+                                memory_order_relaxed) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load_explicit(&helixHeap.regions[dstRIdx].age,
+                                memory_order_relaxed) == 1U);
+    assert(!HelixRegion_HasFlag(&helixHeap.regions[dstRIdx],
+                                HELIX_REGION_FLAG_UNCOMPACTED_SURV));
+    helixStoreRef((HelixAtomicRef_t *)&holderCur->next, NULL);
+    helixStoreRef(&test159OldHolderRoot, NULL);
+    scalanative_GC_remove_roots((void *)&test159OldHolderRoot,
+                                (void *)(&test159OldHolderRoot + 1));
+    atomic_store_explicit(&helixHeap.tenuringThreshold, prevThresh,
+                          memory_order_release);
+
+    // Part B: Immutable single-field raw-ptr owners in `specialOldPrefix`
+    // (`RTTI_FLAG_HAS_CONSERVATIVE_FIELDS | RTTI_FLAG_IMMUTABLE_RAW_PTR_FIELDS
+    //  | RTTI_FLAG_SINGLE_RAW_PTR_AT_0`) targeting either (1) an off-heap
+    // address (`youngPinR0 == UINT32_MAX`) or (2) a dedicated Humongous array
+    // (`youngPinR0 == humRIdx`) must populate
+    // `HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN`, hit the O(1) zero-deref skip path
+    // on the next Young GC, and clear on Full STW.
+    static int32_t immRawPtrOffsets[] = {
+        LAST_FIELD_OFFSET, (int32_t)sizeof(ObjectHeader), LAST_FIELD_OFFSET};
+#ifdef USES_COMPACT_CLASS_REF
+    Rtti *immRawPtrRtti = (Rtti *)(__scalanative_class_base + 0x1E00);
+#else
+    static Rtti immRawPtrRttiStorage;
+    Rtti *immRawPtrRtti = &immRawPtrRttiStorage;
+#endif
+    memset(immRawPtrRtti, 0, sizeof(Rtti));
+    immRawPtrRtti->rt.flags = RTTI_FLAG_HAS_CONSERVATIVE_FIELDS |
+                              RTTI_FLAG_IMMUTABLE_RAW_PTR_FIELDS |
+                              RTTI_FLAG_SINGLE_RAW_PTR_AT_0;
+    immRawPtrRtti->size = (int32_t)(sizeof(ObjectHeader) + sizeof(uintptr_t));
+    immRawPtrRtti->refFieldOffsets = immRawPtrOffsets;
+    assert(HelixObject_HasRawPtrFields(immRawPtrRtti));
+    assert(HelixObject_HasImmutableRawPtrFields(immRawPtrRtti));
+    assert(HelixObject_HasSingleRawPtrAt0(immRawPtrRtti));
+
+    scalanative_GC_add_roots((void *)&test159HumTargetRoot,
+                             (void *)(&test159HumTargetRoot + 1));
+    scalanative_GC_add_roots((void *)&test159ImmOffHeapRoot,
+                             (void *)(&test159ImmOffHeapRoot + 1));
+    scalanative_GC_add_roots((void *)&test159ImmHumRoot,
+                             (void *)(&test159ImmHumRoot + 1));
+
+    test159AllocPartBObjects(immRawPtrRtti);
+    test159ScrubStack();
+
+    // Tenure both conservatively pinned immutable raw-ptr boxes in-place to OLD
+    // via Young GCs at `tenuringThreshold == 1`.
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 1U,
+                          memory_order_release);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    atomic_store_explicit(&helixHeap.tenuringThreshold, prevThresh,
+                          memory_order_release);
+    test159RefreshAndRegisterPartB();
+    test159ScrubStack();
+
+    // Young GC #1 (with non-empty Eden CSet) partitions both Old entries into
+    // `specialOldPrefix`.
+    test159AllocEdenDummy();
+    test159ScrubStack();
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    // Young GC #2 sees both in `specialOldPrefix` and stamps
+    // `HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN` (`UINT32_MAX` and `humRIdx`).
+    test159AllocEdenDummy();
+    test159ScrubStack();
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    uint32_t humRIdx = HelixHeap_RegionIndex(
+        &helixHeap, (uintptr_t)helixLoadRef(&test159HumTargetRoot));
+    Object *immOffCur = (Object *)helixLoadRef(&test159ImmOffHeapRoot);
+    Object *immHumCur = (Object *)helixLoadRef(&test159ImmHumRoot);
+    bool foundOff = false;
+    bool foundHum = false;
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
+    for (size_t i = 0; i < helixHeap.specialOldPrefix; i++) {
+        if (helixHeap.specialObjects[i].obj == immOffCur) {
+            assert(helixHeap.specialObjects[i].youngCleanHandle ==
+                   HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN);
+            assert(helixHeap.specialObjects[i].youngPinR0 == UINT32_MAX);
+            foundOff = true;
+        } else if (helixHeap.specialObjects[i].obj == immHumCur) {
+            assert(helixHeap.specialObjects[i].youngCleanHandle ==
+                   HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN);
+            assert(helixHeap.specialObjects[i].youngPinR0 == humRIdx);
+            foundHum = true;
+        }
+    }
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
+    assert(foundOff && foundHum);
+
+    // Young GC #3 hits the O(1) `HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN` fast
+    // skip for both entries!
+    test159AllocEdenDummy();
+    test159ScrubStack();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.lastStwSpecialYoungSkipped,
+                                memory_order_acquire) >= 2ULL);
+
+    // Full STW must invalidate cached `youngCleanHandle`.
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    Object *immOffPost = (Object *)helixLoadRef(&test159ImmOffHeapRoot);
+    Object *immHumPost = (Object *)helixLoadRef(&test159ImmHumRoot);
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
+    for (size_t i = 0; i < helixHeap.specialObjectCount; i++) {
+        if (helixHeap.specialObjects[i].obj == immOffPost ||
+            helixHeap.specialObjects[i].obj == immHumPost) {
+            assert(helixHeap.specialObjects[i].youngCleanHandle == NULL);
+        }
+    }
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
+
+    helixStoreRef(&test159ImmOffHeapRoot, NULL);
+    helixStoreRef(&test159ImmHumRoot, NULL);
+    helixStoreRef(&test159HumTargetRoot, NULL);
+    scalanative_GC_remove_roots((void *)&test159ImmOffHeapRoot,
+                                (void *)(&test159ImmOffHeapRoot + 1));
+    scalanative_GC_remove_roots((void *)&test159ImmHumRoot,
+                                (void *)(&test159ImmHumRoot + 1));
+    scalanative_GC_remove_roots((void *)&test159HumTargetRoot,
+                                (void *)(&test159HumTargetRoot + 1));
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  [Test 159] PASS (UNCOMPACTED_SURV age-1 isolation & immutable "
+           "raw-ptr O(1) Young-clean skip cache OK)\n");
+}

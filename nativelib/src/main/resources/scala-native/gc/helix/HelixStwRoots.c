@@ -548,22 +548,30 @@ static void helix_scanObjectConservativeFieldsEx(
         return;
     }
 
-    // Raw pointer fields in refFieldOffsets second section.
-    int32_t *offsets = rtti->refFieldOffsets;
-    if (offsets != NULL) {
+    // Raw pointer fields in refFieldOffsets second section (or O(1) inline
+    // `fields[0]` fast path for `RTTI_FLAG_SINGLE_RAW_PTR_AT_0` classes such as
+    // `scala.scalanative.unsafe.Ptr`, avoiding `refFieldOffsets` chase).
+    int32_t singleOff[2] = {(int32_t)sizeof(ObjectHeader), LAST_FIELD_OFFSET};
+    const int32_t *rawOffs = NULL;
+    if (LIKELY(HelixObject_HasSingleRawPtrAt0(rtti))) {
+        rawOffs = singleOff;
+    } else if (rtti->refFieldOffsets != NULL) {
+        const int32_t *offsets = rtti->refFieldOffsets;
         int i = 0;
         while (offsets[i] != LAST_FIELD_OFFSET)
             i++;
-        if (UNLIKELY(trackMovableRawPtr &&
-                     offsets[i + 1] != LAST_FIELD_OFFSET &&
+        rawOffs = &offsets[i + 1];
+    }
+    if (rawOffs != NULL) {
+        if (UNLIKELY(trackMovableRawPtr && rawOffs[0] != LAST_FIELD_OFFSET &&
                      atomic_load_explicit(&heap->oldGcActive,
                                           memory_order_acquire))) {
             HelixHeap_RegisterRawPtrOwnerForOldMark(heap, obj);
         }
-        for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
+        for (int i = 0; rawOffs[i] != LAST_FIELD_OFFSET; i++) {
             sctx.scannedBytes += 32ULL;
             uintptr_t w = atomic_load_explicit(
-                (_Atomic(uintptr_t) *)((uint8_t *)obj + offsets[i]),
+                (_Atomic(uintptr_t) *)((uint8_t *)obj + rawOffs[i]),
                 memory_order_relaxed);
             if (HelixHeap_ContainsAddr(heap, w)) {
                 // PITFALL: Do NOT set `sctx.oldPinOverflow = true` before
@@ -1071,22 +1079,61 @@ void helix_scanSpecialEntrySTW(
         pinRegions && onObj == NULL && !isOldMarkMode &&
         LIKELY(atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                                     memory_order_relaxed) == HELIX_CSET_NONE)) {
-        uintptr_t fastHdr = HelixObject_LoadHeaderAcquire(obj);
-        if (LIKELY(fastHdr != 0U && !HelixObject_IsForwardedWord(fastHdr))) {
-            void *curHandle = (void *)atomic_load_explicit(
-                (_Atomic(uintptr_t) *)&obj->fields[0], memory_order_acquire);
-            if (LIKELY(curHandle == cachedYoungClean)) {
-                if (LIKELY(helixReplayCachedYoungPinsSTW(
-                        heap, committed, pinnedTenureAge, entry))) {
-                    if (outDynamicTracers != NULL) {
-                        (*outDynamicTracers)++;
-                    }
+        if (cachedYoungClean == HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN) {
+            // O(1) zero-deref skip for `inOldPrefix` immutable raw-pointer
+            // owners (`RTTI_FLAG_IMMUTABLE_RAW_PTR_FIELDS`) confirmed to hold
+            // either a permanently off-heap address (`youngPinR0 ==
+            // UINT32_MAX`) or a target inside an active Old/Humongous region
+            // `youngPinR0` re-verified to remain non-`YOUNG_EAGER` and
+            // non-`RAW_PTR`.
+            if (LIKELY(inOldPrefix && !isYoungRegionState(st))) {
+                uint32_t cachedTargetR = entry->youngPinR0;
+                if (cachedTargetR == UINT32_MAX) {
                     if (outYoungSkipped != NULL) {
                         (*outYoungSkipped)++;
                     }
                     return;
                 }
-                HelixSpecialEntry_ClearYoungCache(entry);
+                if (LIKELY(cachedTargetR < committed)) {
+                    HelixRegion *tr = &heap->regions[cachedTargetR];
+                    HelixRegionState tst =
+                        (HelixRegionState)atomic_load_explicit(
+                            &tr->state, memory_order_relaxed);
+                    uint32_t tFlags = atomic_load_explicit(
+                        &tr->regionFlags, memory_order_relaxed);
+                    if ((tst == HELIX_REGION_OLD ||
+                         tst == HELIX_REGION_HUMONGOUS_START ||
+                         tst == HELIX_REGION_HUMONGOUS_CONT) &&
+                        (tFlags & (HELIX_REGION_FLAG_YOUNG_EAGER |
+                                   HELIX_REGION_FLAG_RAW_PTR)) == 0U) {
+                        if (outYoungSkipped != NULL) {
+                            (*outYoungSkipped)++;
+                        }
+                        return;
+                    }
+                }
+            }
+            HelixSpecialEntry_ClearYoungCache(entry);
+        } else {
+            uintptr_t fastHdr = HelixObject_LoadHeaderAcquire(obj);
+            if (LIKELY(fastHdr != 0U &&
+                       !HelixObject_IsForwardedWord(fastHdr))) {
+                void *curHandle = (void *)atomic_load_explicit(
+                    (_Atomic(uintptr_t) *)&obj->fields[0],
+                    memory_order_acquire);
+                if (LIKELY(curHandle == cachedYoungClean)) {
+                    if (LIKELY(helixReplayCachedYoungPinsSTW(
+                            heap, committed, pinnedTenureAge, entry))) {
+                        if (outDynamicTracers != NULL) {
+                            (*outDynamicTracers)++;
+                        }
+                        if (outYoungSkipped != NULL) {
+                            (*outYoungSkipped)++;
+                        }
+                        return;
+                    }
+                    HelixSpecialEntry_ClearYoungCache(entry);
+                }
             }
         }
     }
@@ -1175,6 +1222,11 @@ void helix_scanSpecialEntrySTW(
     uintptr_t *const entrySeenWords = defers ? NULL : seenWords;
 
     if (helixIsCacheableObjectTracerOwner(rtti)) {
+        if (UNLIKELY(!atomic_load_explicit(&heap->hasCacheableTracerSpecials,
+                                           memory_order_relaxed))) {
+            atomic_store_explicit(&heap->hasCacheableTracerSpecials, true,
+                                  memory_order_relaxed);
+        }
         void *curHandle = (void *)atomic_load_explicit(
             (_Atomic(uintptr_t) *)&obj->fields[0], memory_order_acquire);
         if (curHandle == NULL) {
@@ -1260,6 +1312,59 @@ void helix_scanSpecialEntrySTW(
                 }
             } else {
                 HelixSpecialEntry_ClearOldPinCache(entry);
+            }
+            return;
+        }
+    }
+
+    // Fast path for single-field raw-pointer owners (e.g. `BoxedPtr`) during
+    // Init-Young STW: read `obj->fields[0]` directly from the already-resident
+    // L1 cache line (zero `refFieldOffsets` chase), short-circuit off-heap and
+    // pure Old/Humongous targets, and cache
+    // `HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN` for `inOldPrefix` immutable owners.
+    if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY && pinRegions && onObj == NULL &&
+        !isOldMarkMode && HelixObject_HasSingleRawPtrAt0(rtti) &&
+        !Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)) {
+        uintptr_t w = atomic_load_explicit(
+            (_Atomic(uintptr_t) *)&obj->fields[0], memory_order_relaxed);
+        if (!HelixHeap_ContainsAddr(heap, w)) {
+            if (inOldPrefix && !isYoungRegionState(st) &&
+                HelixObject_HasImmutableRawPtrFields(rtti)) {
+                entry->youngCleanHandle = HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN;
+                entry->youngPinR0 = UINT32_MAX;
+                entry->youngPinR1 = UINT32_MAX;
+            }
+            if (outScannedBytes != NULL) {
+                *outScannedBytes += 32ULL;
+            }
+            return;
+        }
+        uint32_t wRIdx = HelixHeap_RegionIndex(heap, w);
+        if (wRIdx >= committed) {
+            if (outScannedBytes != NULL) {
+                *outScannedBytes += 32ULL;
+            }
+            return;
+        }
+        HelixRegion *wr = &heap->regions[wRIdx];
+        HelixRegionState wst = (HelixRegionState)atomic_load_explicit(
+            &wr->state, memory_order_relaxed);
+        uint32_t wFlags =
+            atomic_load_explicit(&wr->regionFlags, memory_order_relaxed);
+        if ((wst == HELIX_REGION_OLD || wst == HELIX_REGION_HUMONGOUS_START ||
+             wst == HELIX_REGION_HUMONGOUS_CONT) &&
+            (wFlags & (HELIX_REGION_FLAG_YOUNG_EAGER |
+                       HELIX_REGION_FLAG_RAW_PTR)) == 0U) {
+            if (inOldPrefix && !isYoungRegionState(st) &&
+                HelixObject_HasImmutableRawPtrFields(rtti) &&
+                (wst != HELIX_REGION_OLD ||
+                 w < atomic_load_explicit(&wr->top, memory_order_relaxed))) {
+                entry->youngCleanHandle = HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN;
+                entry->youngPinR0 = wRIdx;
+                entry->youngPinR1 = UINT32_MAX;
+            }
+            if (outScannedBytes != NULL) {
+                *outScannedBytes += 32ULL;
             }
             return;
         }
@@ -1829,6 +1934,8 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
         (atomic_load_explicit(&heap->handlePrefetcher, memory_order_acquire) !=
          NULL) &&
         (isYoungCleanFilter || st->isOldMarkMode || isOldGroupPinFilter);
+    const bool hasCacheableTracers = atomic_load_explicit(
+        &heap->hasCacheableTracerSpecials, memory_order_relaxed);
     if (st->scanSpecials && specialEntries != NULL) {
         for (;;) {
             size_t cur =
@@ -1868,15 +1975,20 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
             for (size_t i = start; i < end; i++) {
                 if (!useBatchHandlePrefetch) {
                     // Stage-1 prefetch (12 entries ahead): bring owner header
-                    // and allocBitmap cache line into L1 before scanning.
+                    // and allocBitmap cache line into L1 before scanning
+                    // (skipping `HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN` entries
+                    // that never touch `obj` or `allocBitmap`).
                     if (i + 12U < end) {
-                        Object *p12 = specialEntries[i + 12U].obj;
+                        void *ych12 = specialEntries[i + 12U].youngCleanHandle;
+                        bool immSkip12 =
+                            isYoungCleanFilter &&
+                            ych12 == HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN;
+                        Object *p12 =
+                            immSkip12 ? NULL : specialEntries[i + 12U].obj;
                         if (p12 != NULL && HelixHeap_ContainsPtr(heap, p12)) {
                             HelixSwar_PrefetchReadL1(p12);
                             bool skip12 =
-                                (isYoungCleanFilter &&
-                                 specialEntries[i + 12U].youngCleanHandle !=
-                                     NULL) ||
+                                (isYoungCleanFilter && ych12 != NULL) ||
                                 (isOldGroupPinFilter &&
                                  specialEntries[i + 12U].oldPinHandle != NULL);
                             if (!skip12) {
@@ -1887,41 +1999,45 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                             }
                         }
                     }
-                    // Stage-2 prefetch (4 entries ahead): for cacheable VT
-                    // owners that will be scanned (not cache-skipped),
-                    // prefetch the sparse mmap SuspendedStack handle from
-                    // `fields[0]` to hide per-VT TLB + DRAM miss latency.
-                    bool skip4 =
-                        (i + 4U < end) &&
-                        ((isYoungCleanFilter &&
-                          specialEntries[i + 4U].youngCleanHandle != NULL) ||
-                         (isOldGroupPinFilter &&
-                          specialEntries[i + 4U].oldPinHandle != NULL));
-                    if (i + 4U < end && !skip4) {
-                        Object *p4 = specialEntries[i + 4U].obj;
-                        if (p4 != NULL && HelixHeap_ContainsPtr(heap, p4)) {
-                            uint32_t r4 =
-                                HelixHeap_RegionIndex(heap, (uintptr_t)p4);
-                            if (r4 < st->committed &&
-                                !HelixRegion_IsInactiveState(
-                                    (HelixRegionState)atomic_load_explicit(
-                                        &heap->regions[r4].state,
-                                        memory_order_relaxed)) &&
-                                HelixBitmap_TestRelaxed(
-                                    &heap->allocBitmap,
-                                    HelixHeap_GranuleIndex(heap,
-                                                           (uintptr_t)p4))) {
-                                uintptr_t h4 =
-                                    HelixObject_LoadHeaderAcquire(p4);
-                                if (LIKELY(h4 != 0U &&
-                                           !HelixObject_IsForwardedWord(h4)) &&
-                                    helixIsCacheableObjectTracerOwner(
-                                        HelixObject_RttiFromHeader(h4))) {
-                                    void *hnd4 = (void *)atomic_load_explicit(
-                                        (_Atomic(uintptr_t) *)&p4->fields[0],
-                                        memory_order_relaxed);
-                                    if (hnd4 != NULL) {
-                                        HelixSwar_PrefetchReadL1(hnd4);
+                    // Stage-2 prefetch (4 entries ahead): strictly gated on
+                    // `hasCacheableTracers` so non-VT programs never execute
+                    // synchronous `allocBitmap`/`header`/`rtti` DRAM reads 4
+                    // entries ahead just to check for `SuspendedStacks`.
+                    if (hasCacheableTracers && i + 4U < end) {
+                        bool skip4 =
+                            (isYoungCleanFilter &&
+                             specialEntries[i + 4U].youngCleanHandle != NULL) ||
+                            (isOldGroupPinFilter &&
+                             specialEntries[i + 4U].oldPinHandle != NULL);
+                        if (!skip4) {
+                            Object *p4 = specialEntries[i + 4U].obj;
+                            if (p4 != NULL && HelixHeap_ContainsPtr(heap, p4)) {
+                                uint32_t r4 =
+                                    HelixHeap_RegionIndex(heap, (uintptr_t)p4);
+                                if (r4 < st->committed &&
+                                    !HelixRegion_IsInactiveState(
+                                        (HelixRegionState)atomic_load_explicit(
+                                            &heap->regions[r4].state,
+                                            memory_order_relaxed)) &&
+                                    HelixBitmap_TestRelaxed(
+                                        &heap->allocBitmap,
+                                        HelixHeap_GranuleIndex(
+                                            heap, (uintptr_t)p4))) {
+                                    uintptr_t h4 =
+                                        HelixObject_LoadHeaderAcquire(p4);
+                                    if (LIKELY(
+                                            h4 != 0U &&
+                                            !HelixObject_IsForwardedWord(h4)) &&
+                                        helixIsCacheableObjectTracerOwner(
+                                            HelixObject_RttiFromHeader(h4))) {
+                                        void *hnd4 =
+                                            (void *)atomic_load_explicit(
+                                                (_Atomic(uintptr_t) *)&p4
+                                                    ->fields[0],
+                                                memory_order_relaxed);
+                                        if (hnd4 != NULL) {
+                                            HelixSwar_PrefetchReadL1(hnd4);
+                                        }
                                     }
                                 }
                             }

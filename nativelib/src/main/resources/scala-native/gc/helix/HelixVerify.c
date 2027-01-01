@@ -1439,7 +1439,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR |
         HELIX_REGION_FLAG_YOUNG_FULL_SCAN | HELIX_REGION_FLAG_NUMA_INTERLEAVED |
         HELIX_REGION_FLAG_YOUNG_EAGER | HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
-        HELIX_REGION_FLAG_YOUNG_PIN_TENURING;
+        HELIX_REGION_FLAG_YOUNG_PIN_TENURING |
+        HELIX_REGION_FLAG_UNCOMPACTED_SURV;
 
     for (uint32_t rId = 0U; rId < committed && regErr == NULL; rId++) {
         HelixRegion *r = &heap->regions[rId];
@@ -1563,6 +1564,14 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
               isYoungRegionState(st))) {
             regErr = "leaked HELIX_REGION_FLAG_YOUNG_PIN_TENURING outside "
                      "Finish-Young traced non-leaf region";
+            regErrA = rId;
+            regErrB = (uintptr_t)st;
+            break;
+        }
+        if ((flags & HELIX_REGION_FLAG_UNCOMPACTED_SURV) != 0U &&
+            st != HELIX_REGION_YOUNG_SURVIVOR) {
+            regErr = "leaked HELIX_REGION_FLAG_UNCOMPACTED_SURV outside "
+                     "HELIX_REGION_YOUNG_SURVIVOR";
             regErrA = rId;
             regErrB = (uintptr_t)st;
             break;

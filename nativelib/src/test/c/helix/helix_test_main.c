@@ -405,6 +405,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_micro_young_stw_fastpath_and_ultra_ephemeral_runway",
      test_micro_young_stw_fastpath_and_ultra_ephemeral_runway},
+    {"verify_policy",
+     "test_uncompacted_pinned_eden_surv_and_immutable_raw_ptr_cache",
+     test_uncompacted_pinned_eden_surv_and_immutable_raw_ptr_cache},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},

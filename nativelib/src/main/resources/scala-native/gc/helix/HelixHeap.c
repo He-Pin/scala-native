@@ -2652,6 +2652,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->specialOldPrefix = 0;
     heap->stwInitYoungSpecialOldPrefix = SIZE_MAX;
     atomic_init(&heap->specialObjectCountHint, 0U);
+    atomic_init(&heap->hasCacheableTracerSpecials, false);
     memset(&heap->deferredRoots, 0, sizeof(heap->deferredRoots));
     atomic_init(&heap->specialMpscSubmissions, 0ULL);
     atomic_init(&heap->stwResumedSpecials, 0U);
@@ -3581,6 +3582,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     heap->stwInitYoungSpecialOldPrefix = SIZE_MAX;
     atomic_store_explicit(&heap->specialObjectCountHint,
                           heap->specialObjectCount, memory_order_relaxed);
+    atomic_store_explicit(
+        &heap->hasCacheableTracerSpecials,
+        atomic_load_explicit(&heap->objectTracer, memory_order_relaxed) != NULL,
+        memory_order_relaxed);
     heap->specialObjectHashSynced = SIZE_MAX;
     atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, true,
                           memory_order_release);
@@ -4133,7 +4138,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                          HELIX_REGION_FLAG_SUPER_HEAD |
                                          HELIX_REGION_FLAG_SUPER_CONT |
                                          HELIX_REGION_FLAG_RAW_PTR |
-                                         HELIX_REGION_FLAG_YOUNG_EAGER);
+                                         HELIX_REGION_FLAG_YOUNG_EAGER |
+                                         HELIX_REGION_FLAG_UNCOMPACTED_SURV);
             r->humongousSpan = 1U;
             atomic_store_explicit(&r->state, HELIX_REGION_FREE,
                                   memory_order_release);
@@ -6898,7 +6904,8 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
                HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR |
                HELIX_REGION_FLAG_YOUNG_EAGER |
                HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
-               HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
+               HELIX_REGION_FLAG_YOUNG_PIN_TENURING |
+               HELIX_REGION_FLAG_UNCOMPACTED_SURV);
     if (wasYoungEager) {
         atomic_fetch_sub_explicit(&heap->youngEagerLeafRegionCount, 1U,
                                   memory_order_release);
@@ -6978,7 +6985,8 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
                    HELIX_REGION_FLAG_SUPER_HEAD | HELIX_REGION_FLAG_SUPER_CONT |
                    HELIX_REGION_FLAG_RAW_PTR | HELIX_REGION_FLAG_YOUNG_EAGER |
                    HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
-                   HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
+                   HELIX_REGION_FLAG_YOUNG_PIN_TENURING |
+                   HELIX_REGION_FLAG_UNCOMPACTED_SURV);
         if (wasYoungEager) {
             youngEagerDec++;
         }
@@ -7132,7 +7140,8 @@ void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
                    HELIX_REGION_FLAG_SUPER_HEAD | HELIX_REGION_FLAG_SUPER_CONT |
                    HELIX_REGION_FLAG_RAW_PTR | HELIX_REGION_FLAG_YOUNG_EAGER |
                    HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
-                   HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
+                   HELIX_REGION_FLAG_YOUNG_PIN_TENURING |
+                   HELIX_REGION_FLAG_UNCOMPACTED_SURV);
         if (wasYoungEager) {
             youngEagerDec++;
         }
@@ -8864,6 +8873,8 @@ void **scalanative_GC_trace_owned(void *owner, GC_ObjectTracerFn *ownerTracer,
             abort();
         }
     }
+    atomic_store_explicit(&helixHeap.hasCacheableTracerSpecials, true,
+                          memory_order_relaxed);
     HelixHeap_RegisterSpecialObjectFast(&helixHeap, currentMutatorThread,
                                         (Object *)owner);
     return NULL;

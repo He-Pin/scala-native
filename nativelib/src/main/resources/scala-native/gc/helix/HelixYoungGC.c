@@ -588,9 +588,14 @@ static inline bool youngVisitEasyTarget(HelixHeap *heap,
         return false;
     }
 
+    const uint8_t srcAge =
+        atomic_load_explicit(&srcRegion->age, memory_order_relaxed);
     const uint8_t age =
-        (uint8_t)(atomic_load_explicit(&srcRegion->age, memory_order_relaxed) +
-                  1U);
+        UNLIKELY(srcAge > 0U &&
+                 HelixRegion_HasFlagRelaxed(srcRegion,
+                                            HELIX_REGION_FLAG_UNCOMPACTED_SURV))
+            ? 1U
+            : (uint8_t)(srcAge + 1U);
     if (age >= atomic_load_explicit(&heap->tenuringThreshold,
                                     memory_order_relaxed) ||
         age >= HELIX_MAX_PROMOTION_AGE) {
@@ -2894,6 +2899,7 @@ helix_tenurePinnedYoungRegionInPlaceSTW(HelixHeap *heap, uint32_t regionId,
     uintptr_t base =
         HelixRegion_Base(heap->heapBase, heap->regionShift, regionId);
     HelixRegion_ClearCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+    HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_UNCOMPACTED_SURV);
     uintptr_t curTams = atomic_load_explicit(&r->tams, memory_order_acquire);
     if (curTams < base) {
         atomic_store_explicit(&r->tams, base, memory_order_release);
@@ -3685,6 +3691,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         }
                     } else {
                         if (st == HELIX_REGION_YOUNG) {
+                            HelixRegion_SetFlag(
+                                r, HELIX_REGION_FLAG_UNCOMPACTED_SURV);
                             atomic_store_explicit(&r->state,
                                                   HELIX_REGION_YOUNG_SURVIVOR,
                                                   memory_order_release);
@@ -3710,6 +3718,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 }
                 pinnedYoungCount++;
                 if (st == HELIX_REGION_YOUNG) {
+                    HelixRegion_SetFlag(r, HELIX_REGION_FLAG_UNCOMPACTED_SURV);
                     atomic_store_explicit(&r->state,
                                           HELIX_REGION_YOUNG_SURVIVOR,
                                           memory_order_release);
@@ -3734,7 +3743,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 csetResWeightedMilliR +=
                     (uint64_t)HelixPolicy_RegionWeightedMilliR(
                         usedBytes, heap->regionSize, resSurvWPm);
-                if (rAge >= 1U) {
+                if (rAge >= 1U && !HelixRegion_HasFlagRelaxed(
+                                      r, HELIX_REGION_FLAG_UNCOMPACTED_SURV)) {
                     csetSurvInputBytes += usedBytes;
                     uint8_t inBucket =
                         (rAge <= (uint8_t)HELIX_MAX_PROMOTION_AGE)
@@ -3936,6 +3946,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         }
                     } else {
                         if (sst == HELIX_REGION_YOUNG) {
+                            HelixRegion_SetFlag(
+                                sr, HELIX_REGION_FLAG_UNCOMPACTED_SURV);
                             atomic_store_explicit(&sr->state,
                                                   HELIX_REGION_YOUNG_SURVIVOR,
                                                   memory_order_release);
@@ -4591,29 +4603,36 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             size_t wEnd = (gTop + 63U) >> 6;
 
             if (!conservativeKeep) {
+                // `atomic_exchange(csetTable[i], NONE, seq_cst)` above did not
+                // observe `LATCHED`, so Dekker + GenMC Kernel #42 prove zero
+                // concurrent writers can touch `youngPinLiveBitmap`,
+                // `allocBitmap`, or `liveBitmap` for region `i` during STW;
+                // relaxed stores avoid `O(regionSize / 512)` locked RMW stalls
+                // (`LOCK AND` on x86_64) before the release store to
+                // `pr->bitmapState`.
                 bool anyLive = false;
                 for (size_t pw = wStart; pw < wEnd; pw++) {
                     uint64_t liveW = atomic_load_explicit(
                         &heap->youngPinLiveBitmap.words[pw],
-                        memory_order_acquire);
+                        memory_order_relaxed);
                     if (liveW != 0ULL) {
                         anyLive = true;
-                        atomic_fetch_and_explicit(
-                            &heap->youngPinLiveBitmap.words[pw], ~liveW,
-                            memory_order_acq_rel);
+                        atomic_store_explicit(
+                            &heap->youngPinLiveBitmap.words[pw], 0ULL,
+                            memory_order_relaxed);
                     }
                     if (atomic_load_explicit(&heap->allocBitmap.words[pw],
                                              memory_order_relaxed) != liveW) {
                         atomic_store_explicit(&heap->allocBitmap.words[pw],
-                                              liveW, memory_order_release);
+                                              liveW, memory_order_relaxed);
                     }
                     if (hasOldLiveBm) {
                         uint64_t oldLiveW = atomic_load_explicit(
                             &heap->liveBitmap.words[pw], memory_order_relaxed);
                         if ((oldLiveW & ~liveW) != 0ULL) {
-                            atomic_fetch_and_explicit(
-                                &heap->liveBitmap.words[pw], liveW,
-                                memory_order_release);
+                            atomic_store_explicit(&heap->liveBitmap.words[pw],
+                                                  oldLiveW & liveW,
+                                                  memory_order_relaxed);
                         }
                     }
                 }
@@ -4723,8 +4742,21 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             atomic_load_explicit(&pr->transientPinCount,
                                  memory_order_seq_cst) == 0U) {
             // 0-live exact-traced non-leaf region (e.g., stale gap
-            // conservative root word): reclaim directly to FREE.
-            HelixHeap_FreeRegion(heap, i);
+            // conservative root word): defer bitmap/card zeroing outside STW
+            // via safe in-place compaction (`deferredYoungReclaim <= k`) so
+            // multi-MiB regions never stall Finish-Young STW. Reset state/age
+            // so the main `youngRegionBitmap` loop skips survivor accounting
+            // while `DeferFreeYoungBatchSTW` accounts `youngDec` identically.
+            if (!canDeferReclaim || reclaimed < inlineTarget) {
+                HelixHeap_FreeRegion(heap, i);
+            } else {
+                HelixRegion_ClearFlag(pr, HELIX_REGION_FLAG_UNCOMPACTED_SURV);
+                atomic_store_explicit(&pr->age, 0U, memory_order_relaxed);
+                atomic_store_explicit(&pr->state, HELIX_REGION_YOUNG,
+                                      memory_order_relaxed);
+                assert(deferredYoungReclaim <= k);
+                heap->youngReclaimIds[deferredYoungReclaim++] = i;
+            }
             reclaimed++;
             continue;
         }
@@ -4739,6 +4771,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             continue;
         }
         if (pst == HELIX_REGION_YOUNG) {
+            HelixRegion_SetFlag(pr, HELIX_REGION_FLAG_UNCOMPACTED_SURV);
             atomic_store_explicit(&pr->state, HELIX_REGION_YOUNG_SURVIVOR,
                                   memory_order_release);
         }
@@ -4912,6 +4945,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         continue;
                     }
                     if (pst == HELIX_REGION_YOUNG) {
+                        HelixRegion_SetFlag(pr,
+                                            HELIX_REGION_FLAG_UNCOMPACTED_SURV);
                         atomic_store_explicit(&pr->state,
                                               HELIX_REGION_YOUNG_SURVIVOR,
                                               memory_order_release);
@@ -4929,7 +4964,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                                         heap->regionShift);
                     survAgeBytes[bucket] += used;
                     survAgeRegions[bucket]++;
-                    if (livePinCount == 0U) {
+                    if (livePinCount == 0U &&
+                        !HelixRegion_HasFlagRelaxed(
+                            pr, HELIX_REGION_FLAG_UNCOMPACTED_SURV)) {
                         unpinnedSurvAgeBytes[bucket] += used;
                     }
                 } else {
@@ -4968,6 +5005,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         continue;
                     }
                     if (pst == HELIX_REGION_YOUNG) {
+                        HelixRegion_SetFlag(pr,
+                                            HELIX_REGION_FLAG_UNCOMPACTED_SURV);
                         atomic_store_explicit(&pr->state,
                                               HELIX_REGION_YOUNG_SURVIVOR,
                                               memory_order_release);
@@ -5004,7 +5043,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                 heap->regionShift);
                             survAgeBytes[bucket] += used;
                             survAgeRegions[bucket]++;
-                            if (!wasYoungPinned) {
+                            if (!wasYoungPinned &&
+                                !HelixRegion_HasFlagRelaxed(
+                                    &heap->regions[i],
+                                    HELIX_REGION_FLAG_UNCOMPACTED_SURV)) {
                                 unpinnedSurvAgeBytes[bucket] += used;
                             }
                         }

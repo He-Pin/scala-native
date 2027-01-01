@@ -343,6 +343,33 @@ static inline bool HelixObject_HasRawPtrFields(const Rtti *rtti) {
     return offsets[i + 1] != LAST_FIELD_OFFSET;
 }
 
+// True iff `rtti` is a non-array, non-interface class with conservative
+// raw-pointer fields (bit 9 set, bit 10 clear) whose conservative raw-pointer
+// fields are all compiler-proven `final` (immutable after construction).
+static inline bool HelixObject_HasImmutableRawPtrFields(const Rtti *rtti) {
+    const int32_t mask = RTTI_FLAG_IS_ARRAY | RTTI_FLAG_IS_INTERFACE |
+                         RTTI_FLAG_HAS_INLINE_REF_MAP |
+                         RTTI_FLAG_HAS_CONSERVATIVE_FIELDS |
+                         RTTI_FLAG_IMMUTABLE_RAW_PTR_FIELDS;
+    const int32_t expected =
+        RTTI_FLAG_HAS_CONSERVATIVE_FIELDS | RTTI_FLAG_IMMUTABLE_RAW_PTR_FIELDS;
+    return (rtti->rt.flags & mask) == expected;
+}
+
+// True iff `rtti` is a non-array, non-interface class with conservative
+// raw-pointer fields (bit 9 set, bit 10 clear), zero strong reference fields,
+// and a single conservative raw-pointer field at `sizeof(ObjectHeader)`
+// (`obj->fields[0]`), allowing O(1) L1 reads without chasing `refFieldOffsets`.
+static inline bool HelixObject_HasSingleRawPtrAt0(const Rtti *rtti) {
+    const int32_t mask = RTTI_FLAG_IS_ARRAY | RTTI_FLAG_IS_INTERFACE |
+                         RTTI_FLAG_HAS_INLINE_REF_MAP |
+                         RTTI_FLAG_HAS_CONSERVATIVE_FIELDS |
+                         RTTI_FLAG_SINGLE_RAW_PTR_AT_0;
+    const int32_t expected =
+        RTTI_FLAG_HAS_CONSERVATIVE_FIELDS | RTTI_FLAG_SINGLE_RAW_PTR_AT_0;
+    return (rtti->rt.flags & mask) == expected;
+}
+
 // True iff `rtti` has any conservative raw-pointer fields (`refFieldOffsets`
 // second section), BlobArray conservative bytes, or an ObjectTracer hook that
 // Young GC's precise-only slot scanner does not visit.

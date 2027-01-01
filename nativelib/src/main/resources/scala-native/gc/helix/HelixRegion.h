@@ -137,6 +137,16 @@ typedef enum HelixRegionBitmapState {
 // `YOUNG_LEAF` buffers falsely alive on subsequent Young GCs). Cleared inside
 // Finish-Young STW (and `ResetAfterForkChild`).
 #define HELIX_REGION_FLAG_YOUNG_PIN_TENURING ((uint32_t)(1U << 16))
+// Survivor provenance flag stamped when an uncompacted Eden
+// (`HELIX_REGION_YOUNG`) region transitions in-place to
+// `HELIX_REGION_YOUNG_SURVIVOR` due to pinning (so `usedBytes` still reflects
+// uncompacted Eden garbage rather than a dense copied Survivor cohort).
+// Excluded from `csetSurvInputAgeBytes` / `csetSurvInputBytes` /
+// `unpinnedSurvAgeBytes`, and objects evacuated out of it land at `age = 1`
+// (not `age + 1`) so per-age Survivor retention measurements stay strictly
+// unbiased while pinned in-place tenuring still ages `r->age` normally. Cleared
+// on region reclamation, in-place tenuring, and Full GC reset.
+#define HELIX_REGION_FLAG_UNCOMPACTED_SURV ((uint32_t)(1U << 17))
 
 #define HELIX_MEDIUM_SUPER_SPAN 4U
 
