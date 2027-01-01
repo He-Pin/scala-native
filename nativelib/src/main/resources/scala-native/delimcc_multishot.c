@@ -755,13 +755,44 @@ static void rebase_saved_registers(lh_jmp_buf buf, void *old_top,
 #endif
 
 #ifdef SCALANATIVE_FRAME_POINTERS
+/* Up to how many general registers of its callers a frame saves next to its
+ * frame record, and whether below it or above. */
+#if defined(__x86_64__)
+#define SAVED_REGISTERS 5
+#else
+#define SAVED_REGISTERS 10
+#endif
+#if defined(__x86_64__) || defined(__APPLE__)
+#define SAVED_REGISTERS_BELOW 1
+#else
+#define SAVED_REGISTERS_BELOW 0
+#endif
+
+/* Rebases the words in [from, to) that hold an address of the old copy, which
+ * was at [old_low, old_low + size). */
+static inline void rebase_saved_words(void **from, void **to, uintptr_t old_low,
+                                      uintptr_t size, ptrdiff_t diff) {
+    for (void **saved = from; saved < to; saved++)
+        if ((uintptr_t)*saved - old_low < size)
+            *saved = (void *)((uintptr_t)*saved + diff);
+}
+
 /* Rebases the chain of copied frame records, which still link the old copy,
  * from `record` up to `bottom`. Stops at a link that does not point higher
  * into the fragment, e.g. past a frame without a frame record: frames above
  * it keep frame pointers into the old copy. Returns whether it got to
- * `bottom`. */
+ * `bottom`.
+ *
+ * Also rebases the registers that the frames saved. LLVM keeps an address of a
+ * large frame in a register across calls on AArch64, to reach the locals with.
+ * A frame that saves fewer registers has other words in their place, for which
+ * an address of the old copy is no less stale. No word is visited twice: the
+ * copies can overlap. */
 static bool rebase_frame_records(void **record, void *low, void **bottom,
                                  ptrdiff_t diff) {
+    const uintptr_t old_low = (uintptr_t)low - diff;
+    const uintptr_t size = (uintptr_t)bottom - (uintptr_t)low;
+    void **visited = (void **)low;
     if ((uintptr_t)record < (uintptr_t)low)
         return false;
     while (record < bottom) {
@@ -769,6 +800,19 @@ static bool rebase_frame_records(void **record, void *low, void **bottom,
         if (next <= (uintptr_t)record || next > (uintptr_t)bottom ||
             (next & (sizeof(void *) - 1)) != 0)
             return false;
+#if SAVED_REGISTERS_BELOW
+        void **from = record - visited > SAVED_REGISTERS
+                          ? record - SAVED_REGISTERS
+                          : visited;
+        rebase_saved_words(from, record, old_low, size, diff);
+        visited = record + 2;
+#else
+        void **to = (void **)next - record > SAVED_REGISTERS + 2
+                        ? record + 2 + SAVED_REGISTERS
+                        : (void **)next;
+        rebase_saved_words(record + 2, to, old_low, size, diff);
+        (void)visited;
+#endif
         record = record[0] = (void **)next;
     }
     return record == bottom;
@@ -1020,8 +1064,25 @@ void __continuation_resume_impl(void *tail, Continuation *continuation,
     /* Do not rewrite arbitrary stack words here.
      * Rewriting non-pointer values that happen to look like stack addresses can
      * corrupt frame data under heavy continuation churn. */
+#ifdef BOUNDARY_FRAME_RECORD_OFFSET
+    void **bottom = (void **)((char *)target + continuation->size -
+                              BOUNDARY_FRAME_RECORD_OFFSET);
+#endif
+#ifdef SCALANATIVE_FRAME_POINTERS
+    // Only reported: foreign code in the fragment may keep no frame records
+    bool rebased = rebase_frame_records(
+        (void **)return_buf[JMPBUF_FRAME_POINTER_OFFSET], target, bottom, diff);
+    if (!rebased)
+        debug_printf("continuation %p: frame records not rebased up to the "
+                     "boundary\n",
+                     (void *)continuation);
+    (void)rebased;
+#endif
     // fix the handlers in cont->stack (continuation_rebase_ptr preserves NULL)
     for (;;) {
+        // from the addresses of the original, which has the fragment unchanged
+        memcpy(h_tail, continuation->stack + ((char *)h_tail - (char *)target),
+               sizeof(Handler));
         fix_addr(h_tail->result);
         if (h_tail->stack_btm != NULL) {
             if (continuation_contains_stack_address(continuation,
@@ -1059,19 +1120,7 @@ void __continuation_resume_impl(void *tail, Continuation *continuation,
         ret_addr;
 #ifdef BOUNDARY_FRAME_RECORD_OFFSET
     // and link its frame record to the resumer's
-    void **bottom = (void **)((char *)target + continuation->size -
-                              BOUNDARY_FRAME_RECORD_OFFSET);
     bottom[0] = ret_fp;
-#endif
-#ifdef SCALANATIVE_FRAME_POINTERS
-    // Only reported: foreign code in the fragment may keep no frame records
-    bool rebased = rebase_frame_records(
-        (void **)return_buf[JMPBUF_FRAME_POINTER_OFFSET], target, bottom, diff);
-    if (!rebased)
-        debug_printf("continuation %p: frame records not rebased up to the "
-                     "boundary\n",
-                     (void *)continuation);
-    (void)rebased;
 #endif
 #ifdef _WIN32
     rebase_saved_registers(return_buf, continuation->stack_top,
