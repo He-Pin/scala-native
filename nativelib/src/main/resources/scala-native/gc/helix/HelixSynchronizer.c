@@ -931,6 +931,7 @@ static void waitForResumption(MutatorThread *selfThread);
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
 #include "shared/YieldPointTrap.h"
 #include "shared/SafepointPollTrampoline.h"
+#include "stackOverflowGuards.h"
 #ifdef _WIN32
 #include "StackTrace.h"
 #include <errhandlingapi.h>
@@ -1205,6 +1206,13 @@ static void HelixSafepointTrapHandler(int sig, siginfo_t *siginfo, void *uap) {
         if (!scalanative_gc_safepoint_prepare_redirect(uap, self)) {
             Synchronizer_yield();
         }
+        errno = old_errno;
+        return;
+    }
+    if (siginfo != NULL &&
+        HelixSynchronizer_IsAccessPermissionFault(sig, siginfo->si_code) &&
+        scalanative_StackOverflowGuards_isTrapFault(siginfo->si_addr) &&
+        scalanative_gc_safepoint_handle_stack_overflow_poll(uap, self)) {
         errno = old_errno;
         return;
     }
@@ -1665,6 +1673,9 @@ void HelixSynchronizer_Init(void) {
     if (scalanative_GC_yieldpoint_trap == NULL)
         exit(1);
     YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
+    scalanative_StackOverflowGuards_setTrap(
+        (char *)scalanative_GC_yieldpoint_trap +
+        YIELDPOINT_TRAP_STACK_OVERFLOW_OFFSET);
     setupTrapHandler();
 #endif
 #ifndef _WIN32

@@ -3444,7 +3444,8 @@ private[scalanative] object HelixLoweringAnalysis {
           nm == "scalanative_dyndispatch" ||
           nm == "scalanative_itable_find" ||
           nm == "scalanative_Exception_onCatch" ||
-          nm == "scalanative_StackOverflowGuards_check"
+          nm == "scalanative_StackOverflowGuards_check" ||
+          nm == "scalanative_StackOverflowGuards_poll"
         }
       def resolveVirtualTargets(
           recvTy: nir.Type,

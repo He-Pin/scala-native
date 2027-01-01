@@ -92,7 +92,8 @@ private[scalanative] object HelixBarrierVerifier {
   private val PrologueSafepointExterns: Set[String] = Set(
     "scalanative_GC_helix_yield_slow",
     "scalanative_GC_yield",
-    "scalanative_StackOverflowGuards_check"
+    "scalanative_StackOverflowGuards_check",
+    "scalanative_StackOverflowGuards_poll"
   )
 
   private val SafepointFreeHelixExterns: Set[String] =
