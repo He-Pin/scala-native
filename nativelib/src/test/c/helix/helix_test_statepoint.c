@@ -1799,6 +1799,7 @@ static NOINLINE void checkListedSlotMarksPinned(void **value) {
     assert(HelixRoots_RelocatePreciseRootSlotsSTW(&helixHeap, &listed, false) ==
            0U);
     assert(HelixBitmap_Test(&helixHeap.youngPinLiveBitmap, granule));
+    HelixBitmap_ClearBitAtomic(&helixHeap.youngPinLiveBitmap, granule);
     assert((uintptr_t)*value == word);
     atomic_store(tag, savedTag);
     HelixPreciseRootList_Destroy(&listed);

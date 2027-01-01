@@ -3291,5 +3291,96 @@ theorem broken_missing_post_window_b_weak_drain_dangles_counterexample :
     danglingAfterReclaim = true := by
   decide
 
+/-! ## 13. Permanent Off-Heap Immutable Raw-Ptr Pruning & `YOUNG_PIN_BM_DIRTY`
+    Models the two 48 GiB sub-millisecond STW optimizations:
+    1. `HelixObject_IsPermanentOffHeapImmutableRawPtr` (`HelixObject.h` /
+       `HelixHeap.c` / `HelixStwRoots.c`): dropping a single-field immutable
+       raw-pointer box (`!hasTracer`) iff `w != 0 && !inHeap(w)` permanently
+       removes completed off-heap `Ptr`/`CStruct`/`CArray`/`CFuncPtr` boxes
+       while preserving every pre-constructor (`w == 0`) box and every in-heap
+       pin (`inHeap(w)`).
+    2. `HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY` (`HelixRegion.h` /
+       `HelixYoungGC.c` / `HelixVerify.c`): Init-Young STW skips the per-region
+       `youngPinLiveBitmap` `memset` whenever `!dirty`; Finish-Young clears
+       `dirty` strictly on uncontended sweeps (`!conservativeKeep`) where
+       Dekker `seq_cst` guarantees zero post-disarm FFI bitmap writes, while
+       keeping `dirty = true` on Dekker backoff or `conservativeKeep`. -/
+
+inductive RawPtrFieldState where
+  | zeroPreInit
+  | offHeapNonNull
+  | inHeapNonNull
+  deriving DecidableEq, Repr
+
+def shouldPruneImmutableRawPtr (singleAt0 immutableRaw hasTracer : Bool)
+    (field : RawPtrFieldState) : Bool :=
+  singleAt0 && immutableRaw && (!hasTracer) && (field == .offHeapNonNull)
+
+theorem offheap_immutable_single_raw_ptr_prune_sound
+    (singleAt0 immutableRaw hasTracer : Bool) (field : RawPtrFieldState) :
+    let pruned := shouldPruneImmutableRawPtr singleAt0 immutableRaw hasTracer field
+    -- Can an immutable field initialized to `offHeapNonNull` ever become in-heap later? No!
+    -- Can `zeroPreInit` or `inHeapNonNull` (or mutable / tracer) ever be pruned? Never!
+    let lostInHeapPin := pruned && (field == .inHeapNonNull)
+    let droppedPreInit := pruned && (field == .zeroPreInit)
+    let droppedMutableOrTracer := pruned && ((!immutableRaw) || hasTracer)
+    lostInHeapPin = false ∧
+    droppedPreInit = false ∧
+    droppedMutableOrTracer = false ∧
+    (singleAt0 = true ∧ immutableRaw = true ∧ hasTracer = false ∧
+      field = .offHeapNonNull → pruned = true) := by
+  cases singleAt0 <;> cases immutableRaw <;> cases hasTracer <;>
+    cases field <;> decide
+
+theorem broken_drop_zero_raw_ptr_loses_post_ctor_inheap_pin_counterexample :
+    let brokenPruneZero := true
+    let ctorLaterWritesInHeap := true
+    let lostInHeapPin := brokenPruneZero && ctorLaterWritesInHeap
+    lostInHeapPin = true := by
+  decide
+
+structure YoungPinBmDirtyOutcome where
+  staleBitSeenAtNextInit : Bool
+  skippedNextInitMemset : Bool
+  deriving DecidableEq, Repr
+
+def evalYoungPinBmDirtyCycle (prevDirty initDekkerBackoff conservativeKeep
+    lateFfiWriteAfterDisarm clearDirtyOnlyWhenUncontended : Bool) :
+    YoungPinBmDirtyOutcome :=
+  -- When `!conservativeKeep` and `!initDekkerBackoff`, Dekker `seq_cst` makes
+  -- a post-disarm FFI bitmap write impossible (`canLateWrite = false`).
+  let canLateWrite :=
+    lateFfiWriteAfterDisarm && (initDekkerBackoff || conservativeKeep)
+  -- Init-Young clears `youngPinLiveBitmap` iff `prevDirty`, then stamps `dirty := true`.
+  let initCleared := prevDirty
+  let _dirtyAtArm := true
+  -- Finish-Young zeroes all bits in `[base, top)` when `!initDekkerBackoff`,
+  -- then a preempted FFI thread may write a bit iff `canLateWrite`.
+  let bitmapHasBitAfterCycle := canLateWrite
+  let dirtyAfterCycle :=
+    if initDekkerBackoff then true
+    else if clearDirtyOnlyWhenUncontended then conservativeKeep
+    else false
+  -- Next Init-Young clears iff `dirtyAfterCycle`; stale bit survives iff
+  -- `bitmapHasBitAfterCycle && !dirtyAfterCycle`!
+  let _ := initCleared
+  { staleBitSeenAtNextInit := bitmapHasBitAfterCycle && (!dirtyAfterCycle)
+    skippedNextInitMemset := !dirtyAfterCycle }
+
+theorem young_pin_bm_dirty_skip_clear_sound
+    (prevDirty initDekkerBackoff conservativeKeep lateFfiWriteAfterDisarm : Bool) :
+    let r := evalYoungPinBmDirtyCycle prevDirty initDekkerBackoff
+      conservativeKeep lateFfiWriteAfterDisarm true
+    r.staleBitSeenAtNextInit = false ∧
+    (initDekkerBackoff = false ∧ conservativeKeep = false →
+      r.skippedNextInitMemset = true) := by
+  cases prevDirty <;> cases initDekkerBackoff <;>
+    cases conservativeKeep <;> cases lateFfiWriteAfterDisarm <;> decide
+
+theorem broken_clear_dirty_flag_on_conservative_keep_stale_bit_counterexample :
+    let r := evalYoungPinBmDirtyCycle false false true true false
+    r.staleBitSeenAtNextInit = true := by
+  decide
+
 end HelixPinRescue
 

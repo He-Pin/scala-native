@@ -1455,7 +1455,8 @@ HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         HELIX_REGION_FLAG_YOUNG_FULL_SCAN | HELIX_REGION_FLAG_NUMA_INTERLEAVED |
         HELIX_REGION_FLAG_YOUNG_EAGER | HELIX_REGION_FLAG_YOUNG_CACHED_VT_PIN |
         HELIX_REGION_FLAG_YOUNG_PIN_TENURING |
-        HELIX_REGION_FLAG_UNCOMPACTED_SURV;
+        HELIX_REGION_FLAG_UNCOMPACTED_SURV |
+        HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY;
 
     for (uint32_t rId = 0U; rId < committed && regErr == NULL; rId++) {
         HelixRegion *r = &heap->regions[rId];
@@ -1590,6 +1591,38 @@ HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             regErrA = rId;
             regErrB = (uintptr_t)st;
             break;
+        }
+        if (phase == HELIX_VERIFY_FINISH_YOUNG &&
+            HelixHeap_IsYoungPinnedCSet(cset) &&
+            (flags & HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY) == 0U) {
+            regErr = "active YOUNG_PINNED region missing "
+                     "HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY";
+            regErrA = rId;
+            regErrB = (uintptr_t)cset;
+            break;
+        }
+        if (heap->youngPinLiveBitmap.words != NULL &&
+            st != HELIX_REGION_RECLAIMING &&
+            (flags & HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY) == 0U &&
+            !HelixHeap_IsYoungPinnedCSet(cset)) {
+            size_t gStart = HelixHeap_GranuleIndex(heap, base);
+            size_t gCount = heap->regionSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
+            size_t wStart = gStart >> 6;
+            size_t wEnd = (gStart + gCount) >> 6;
+            for (size_t yw = wStart; yw < wEnd; yw++) {
+                uint64_t dirtyW = atomic_load_explicit(
+                    &heap->youngPinLiveBitmap.words[yw], memory_order_relaxed);
+                if (UNLIKELY(dirtyW != 0ULL)) {
+                    regErr = "non-zero youngPinLiveBitmap word with "
+                             "HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY clear";
+                    regErrA = rId;
+                    regErrB = (uintptr_t)yw;
+                    break;
+                }
+            }
+            if (regErr != NULL) {
+                break;
+            }
         }
 
         switch (st) {

@@ -702,7 +702,11 @@ run_lean_2b_pin() {
     "HelixPinRescue.rescued_region_weak_referent_never_stamps_leaf_hit_or_pin" \
     "HelixPinRescue.broken_rescue_all_refs_mode_resurrects_dead_young_eager_counterexample" \
     "HelixPinRescue.post_conc_weak_window_b_drain_clears_residual_weak_ref" \
-    "HelixPinRescue.broken_missing_post_window_b_weak_drain_dangles_counterexample"
+    "HelixPinRescue.broken_missing_post_window_b_weak_drain_dangles_counterexample" \
+    "HelixPinRescue.offheap_immutable_single_raw_ptr_prune_sound" \
+    "HelixPinRescue.broken_drop_zero_raw_ptr_loses_post_ctor_inheap_pin_counterexample" \
+    "HelixPinRescue.young_pin_bm_dirty_skip_clear_sound" \
+    "HelixPinRescue.broken_clear_dirty_flag_on_conservative_keep_stale_bit_counterexample"
 }
 
 run_lean_2c_delta() {
