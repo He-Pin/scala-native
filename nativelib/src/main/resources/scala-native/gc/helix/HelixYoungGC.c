@@ -1069,11 +1069,14 @@ static void helix_workerYoungEvacImpl(HelixHeap *heap, int workerId,
                 if (end > rootCount) {
                     end = rootCount;
                 }
+                uintptr_t lastW = 0U;
                 for (uint32_t idx = start; idx < end; idx++) {
                     uintptr_t w = heap->youngPinnedRootWords[idx];
-                    if (w == 0U || !HelixHeap_ContainsAddr(heap, w)) {
+                    if (w == 0U || w == lastW ||
+                        !HelixHeap_ContainsAddr(heap, w)) {
                         continue;
                     }
+                    lastW = w;
                     uint32_t wRIdx = HelixHeap_RegionIndex(heap, w);
                     if (UNLIKELY(wRIdx >= committed)) {
                         continue;
@@ -1085,7 +1088,23 @@ static void helix_workerYoungEvacImpl(HelixHeap *heap, int workerId,
                                                    HELIX_REGION_FLAG_LEAF)) {
                         continue;
                     }
-                    Object *obj = HelixHeap_FindObjectContaining(heap, w);
+                    // Fast already-marked short-circuit: `youngPinLiveBitmap`
+                    // bits are only ever set at exact object base granules, so
+                    // an already-marked aligned root word skips walking the
+                    // TLAB slice completely.
+                    if ((w & ~HELIX_ALLOC_ALIGNMENT_MASK) == 0U &&
+                        HelixBitmap_TestRelaxed(
+                            &heap->youngPinLiveBitmap,
+                            HelixHeap_GranuleIndex(heap, w))) {
+                        continue;
+                    }
+                    // `HELIX_CSET_YOUNG_PINNED` regions are frozen at
+                    // Init-Young STW (no mutator allocates into them;
+                    // `!oldActive`), so caching 512B object-start anchors in
+                    // `allocBitmap` is monotonic and avoids re-walking TLAB
+                    // slices for sibling stack roots.
+                    Object *obj = HelixHeap_FindObjectContainingEx(
+                        heap, w, /*allowAnchorBackfill=*/true);
                     if (obj != NULL) {
                         uint32_t objRIdx =
                             HelixHeap_RegionIndex(heap, (uintptr_t)obj);
@@ -4046,7 +4065,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // When no Old GC phase co-runs, free headroom is healthy, and recent
     // empirical survival & dirty-card work are tiny, attempt bounded
     // synchronous evacuation inside Init-Young STW (hard-capped at <=512 dirty
-    // cards, <=64 KiB copied, <=1024 traced objects, and <=250 us wall-clock).
+    // cards, <=128 KiB copied, <=8192 traced objects, and <=350 us wall-clock).
     // If all work completes within budget, we skip arming `evacActive` (0%
     // load-barrier slow-path duty cycle) and merge Init-Young + Finish-Young
     // into one sub-ms STW pause; if the budget is exceeded, we arm
@@ -4083,7 +4102,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                       memory_order_relaxed) &&
                 yCntMicro >= 4ULL && ewmaSurvMicro < 25ULL &&
                 peakSurvMicro < 50ULL && lastCardsMicro <= 512U &&
-                lastCopiedMicro <= ((uint64_t)64U << 10) && !pinRootOvMicro &&
+                lastCopiedMicro <= ((uint64_t)128U << 10) && !pinRootOvMicro &&
                 pinRootCntMicro <= 256U &&
                 snapshotCards <= ((size_t)1024U << 10);
             if (tryMicroStw) {
@@ -4095,9 +4114,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                       memory_order_release);
                 HelixYoungStwBudget microBudget = {
                     .maxDirtyCards = 512U,
-                    .maxCopiedBytes = (uint64_t)64U << 10,
-                    .maxStep2Objs = 1024U,
-                    .deadlineNs = Time_current_nanos() + 250000ULL,
+                    .maxCopiedBytes = (uint64_t)128U << 10,
+                    .maxStep2Objs = 8192U,
+                    .deadlineNs = Time_current_nanos() + 350000ULL,
                     .cardsScanned = 0U,
                     .exhausted = false,
                 };
@@ -4110,6 +4129,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     !HelixWorkQueue_CountAtLeast(&heap->youngWeakRefQueue,
                                                  64U)) {
                     completedInSingleStw = true;
+                    atomic_store_explicit(&heap->youngMicroStwBailStreak, 0U,
+                                          memory_order_relaxed);
                     atomic_fetch_add_explicit(
                         &heap->youngMicroStwCompletedCount, 1ULL,
                         memory_order_relaxed);
@@ -4124,8 +4145,17 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 } else {
                     atomic_fetch_add_explicit(&heap->youngMicroStwBailoutCount,
                                               1ULL, memory_order_relaxed);
-                    atomic_store_explicit(&heap->youngMicroStwCooldown, 8U,
-                                          memory_order_relaxed);
+                    uint32_t prevStreak = atomic_load_explicit(
+                        &heap->youngMicroStwBailStreak, memory_order_relaxed);
+                    uint32_t nextStreak =
+                        prevStreak < 3U ? (prevStreak + 1U) : 3U;
+                    atomic_store_explicit(&heap->youngMicroStwBailStreak,
+                                          nextStreak, memory_order_relaxed);
+                    uint32_t nextCooldown =
+                        (nextStreak == 1U) ? 2U
+                                           : ((nextStreak == 2U) ? 4U : 8U);
+                    atomic_store_explicit(&heap->youngMicroStwCooldown,
+                                          nextCooldown, memory_order_relaxed);
                 }
             }
         }

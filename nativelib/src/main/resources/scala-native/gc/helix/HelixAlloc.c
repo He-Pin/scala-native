@@ -339,36 +339,40 @@ static void *allocFromBufferOrNewRegionEx(
 }
 
 static inline size_t helixTlabTargetSize(const HelixHeap *heap,
-                                         const HelixAllocBuffer *tlab) {
+                                         const HelixAllocBuffer *tlab,
+                                         bool isLeaf) {
     if (UNLIKELY(atomic_load_explicit(&heap->nocacheEnabled,
                                       memory_order_relaxed))) {
         return HELIX_ALLOC_BITMAP_WORD_BYTES;
     }
+    size_t maxRefill =
+        isLeaf ? heap->leafTlabMaxRefillSize : heap->tlabMaxRefillSize;
     size_t target = heap->tlabMinRefillSize;
     if (tlab != NULL && tlab->nextPlabSize >= heap->tlabMinRefillSize) {
         target = tlab->nextPlabSize;
     }
-    if (target > heap->tlabMaxRefillSize) {
-        target = heap->tlabMaxRefillSize;
+    if (target > maxRefill) {
+        target = maxRefill;
     }
     return target;
 }
 
 static inline void helixTlabAdvanceSize(const HelixHeap *heap,
                                         HelixAllocBuffer *tlab,
-                                        size_t currentTarget) {
+                                        size_t currentTarget, bool isLeaf) {
     if (tlab == NULL || UNLIKELY(atomic_load_explicit(&heap->nocacheEnabled,
                                                       memory_order_relaxed)))
         return;
+    size_t maxRefill =
+        isLeaf ? heap->leafTlabMaxRefillSize : heap->tlabMaxRefillSize;
     size_t base = currentTarget < heap->tlabMinRefillSize
                       ? heap->tlabMinRefillSize
                       : currentTarget;
-    // jemalloc tcache_ncached_fill_after_refill: double on consecutive refills
-    // within a Young cycle up to tlabMaxRefillSize so hot carrier threads cut
-    // slow-path r->top CAS traffic by up to 75%.
+    // Double on consecutive refills within a Young cycle up to the pool's
+    // refill cap so hot carrier threads cut slow-path r->top CAS traffic.
     size_t next = Helix_AlignUp(base << 1, HELIX_ALLOC_BITMAP_WORD_BYTES);
-    if (next > heap->tlabMaxRefillSize) {
-        next = heap->tlabMaxRefillSize;
+    if (next > maxRefill) {
+        next = maxRefill;
     }
     tlab->nextPlabSize = (uint32_t)next;
 }
@@ -3008,7 +3012,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
         }
     }
 
-    size_t tlabTarget = helixTlabTargetSize(heap, tlab);
+    size_t tlabTarget = helixTlabTargetSize(heap, tlab, useYoungLeaf);
     size_t refillSize = alignedSize > tlabTarget ? alignedSize : tlabTarget;
     if (refillSize > heap->regionSize)
         refillSize = heap->regionSize;
@@ -3027,7 +3031,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
                 HelixActivePool_NoteContention(heap, youngPool, casRetries);
                 helixPoolRehashOnCollision(heap, youngPool, self, threadSalt);
             }
-            helixTlabAdvanceSize(heap, tlab, tlabTarget);
+            helixTlabAdvanceSize(heap, tlab, tlabTarget, useYoungLeaf);
             if (tlab->cursor + alignedSize <= tlab->limit) {
                 uintptr_t ptr = tlab->cursor;
                 __atomic_store_n(&tlab->cursor, ptr + alignedSize,
@@ -3051,7 +3055,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
         tryRefillFromSharedYoungRegionEx(heap, youngPool, tlab, alignedSize,
                                          refillSize, threadSalt, useYoungLeaf);
     if (sharedMem != NULL) {
-        helixTlabAdvanceSize(heap, tlab, tlabTarget);
+        helixTlabAdvanceSize(heap, tlab, tlabTarget, useYoungLeaf);
         *outUsedTlab = true;
         return sharedMem;
     }
@@ -3064,7 +3068,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
     void *gapMem =
         tryAllocFromRecycledGaps(heap, tlab, alignedSize, refillSize, true);
     if (gapMem != NULL) {
-        helixTlabAdvanceSize(heap, tlab, tlabTarget);
+        helixTlabAdvanceSize(heap, tlab, tlabTarget, useYoungLeaf);
         *outUsedTlab = (tlab != NULL);
         return gapMem;
     }
@@ -3075,7 +3079,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
             alignedSize, refillSize, HELIX_RESERVE_GC, true, true,
             useYoungLeaf);
         if (epsMem != NULL) {
-            helixTlabAdvanceSize(heap, tlab, tlabTarget);
+            helixTlabAdvanceSize(heap, tlab, tlabTarget, useYoungLeaf);
             *outUsedTlab = (tlab != NULL);
             return epsMem;
         }
@@ -3106,7 +3110,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
                                                      alignedSize, refillSize,
                                                      threadSalt, useYoungLeaf);
         if (sharedMem != NULL) {
-            helixTlabAdvanceSize(heap, tlab, tlabTarget);
+            helixTlabAdvanceSize(heap, tlab, tlabTarget, useYoungLeaf);
             *outUsedTlab = true;
             return sharedMem;
         }
@@ -3122,7 +3126,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
                                            false);
         }
         if (mem != NULL) {
-            helixTlabAdvanceSize(heap, tlab, tlabTarget);
+            helixTlabAdvanceSize(heap, tlab, tlabTarget, useYoungLeaf);
             *outUsedTlab = (tlab != NULL);
             return mem;
         }
@@ -3190,7 +3194,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
     }
     if (UNLIKELY(smallTimedOut)) {
         if (finalMem != NULL) {
-            helixTlabAdvanceSize(heap, tlab, tlabTarget);
+            helixTlabAdvanceSize(heap, tlab, tlabTarget, useYoungLeaf);
             *outUsedTlab = (tlab != NULL);
             return finalMem;
         }
@@ -3265,7 +3269,7 @@ static void *allocRawMemoryExBody(HelixHeap *heap, size_t alignedSize,
                                             false);
     }
     if (finalMem != NULL) {
-        helixTlabAdvanceSize(heap, tlab, tlabTarget);
+        helixTlabAdvanceSize(heap, tlab, tlabTarget, useYoungLeaf);
         *outUsedTlab = (tlab != NULL);
         return finalMem;
     }

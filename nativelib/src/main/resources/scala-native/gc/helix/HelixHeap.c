@@ -2281,14 +2281,17 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         heap->tlabRefillSize = HELIX_TLAB_MICRO_MIN_REFILL;
         heap->tlabMaxRefillSize =
             qReg < HELIX_TLAB_MIN_REFILL ? qReg : HELIX_TLAB_MIN_REFILL;
+        heap->leafTlabMaxRefillSize = heap->tlabMaxRefillSize;
     } else if (maxHeapSize <= ((size_t)16U << 20)) {
         heap->tlabMinRefillSize = HELIX_TLAB_EMBEDDED_MIN_REFILL;
         heap->tlabRefillSize = HELIX_TLAB_EMBEDDED_MIN_REFILL;
         heap->tlabMaxRefillSize = HELIX_TLAB_MIN_REFILL;
+        heap->leafTlabMaxRefillSize = heap->tlabMaxRefillSize;
     } else if (maxHeapSize <= ((size_t)32U << 20)) {
         heap->tlabMinRefillSize = HELIX_TLAB_MIN_REFILL;
         heap->tlabRefillSize = HELIX_TLAB_MIN_REFILL;
         heap->tlabMaxRefillSize = ((size_t)32U << 10);
+        heap->leafTlabMaxRefillSize = heap->tlabMaxRefillSize;
     } else {
         heap->tlabMinRefillSize = HELIX_TLAB_MIN_REFILL;
         heap->tlabRefillSize = HELIX_TLAB_MAX_REFILL;
@@ -2299,7 +2302,15 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         if (maxByRegion < HELIX_TLAB_MIN_REFILL) {
             maxByRegion = HELIX_TLAB_MIN_REFILL;
         }
+        // Keep non-leaf TLAB spans <= 32 KiB (L1d-resident) so conservative
+        // `HelixHeap_FindObjectContaining` walks on 1 MiB..128 MiB regions stay
+        // O(<= 32 KiB) (~15 us) instead of scanning 128-256 KiB of dead objects
+        // per stack root, while `YOUNG_LEAF` (`>= 512 B`, per-object exact
+        // `allocBitmap` bits) retains full 128-256 KiB server refill scaling.
+        size_t nonLeafCap = ((size_t)32U << 10);
         heap->tlabMaxRefillSize =
+            nonLeafCap < maxByRegion ? nonLeafCap : maxByRegion;
+        heap->leafTlabMaxRefillSize =
             maxByHeap < maxByRegion ? maxByHeap : maxByRegion;
     }
     if (heap->tlabMinRefillSize > regionSize) {
@@ -2313,6 +2324,12 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     }
     if (heap->tlabMaxRefillSize < heap->tlabMinRefillSize) {
         heap->tlabMaxRefillSize = heap->tlabMinRefillSize;
+    }
+    if (heap->leafTlabMaxRefillSize > regionSize) {
+        heap->leafTlabMaxRefillSize = regionSize;
+    }
+    if (heap->leafTlabMaxRefillSize < heap->tlabMinRefillSize) {
+        heap->leafTlabMaxRefillSize = heap->tlabMinRefillSize;
     }
     heap->maxRegions = maxRegions;
     heap->granuleCount = granuleCount;
@@ -2933,6 +2950,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->lastYoungCycleCardsScanned, 0U);
     atomic_init(&heap->lastYoungCopiedBytes, 0ULL);
     atomic_init(&heap->youngMicroStwCooldown, 0U);
+    atomic_init(&heap->youngMicroStwBailStreak, 0U);
     atomic_init(&heap->youngMicroStwCompletedCount, 0ULL);
     atomic_init(&heap->youngMicroStwBailoutCount, 0ULL);
     heap->youngCardLimit = 0;
@@ -3405,6 +3423,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->lastYoungCopiedBytes, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngMicroStwCooldown, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngMicroStwBailStreak, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngMicroStwCompletedCount, 0ULL,
                           memory_order_relaxed);
@@ -4266,6 +4286,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->lastYoungCopiedBytes, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngMicroStwCooldown, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngMicroStwBailStreak, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngMicroStwCompletedCount, 0ULL,
                           memory_order_relaxed);

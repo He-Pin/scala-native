@@ -458,6 +458,7 @@ typedef struct HelixHeap {
     size_t tlabRefillSize;
     size_t tlabMinRefillSize;
     size_t tlabMaxRefillSize;
+    size_t leafTlabMaxRefillSize;
     uint32_t maxRegions;
     size_t granuleCount;
     size_t cardCount;
@@ -1245,6 +1246,7 @@ typedef struct HelixHeap {
     // counters governing the work-bounded single-STW micro-Young fast path.
     atomic_uint_fast64_t lastYoungCopiedBytes;
     _Atomic(uint32_t) youngMicroStwCooldown;
+    _Atomic(uint32_t) youngMicroStwBailStreak;
     atomic_uint_fast64_t youngMicroStwCompletedCount;
     atomic_uint_fast64_t youngMicroStwBailoutCount;
     // Full-phase zero-contention worker skew oracle: cache-line-padded slots

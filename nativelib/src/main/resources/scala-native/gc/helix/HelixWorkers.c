@@ -2219,6 +2219,27 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
             !atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed)) {
             return 1;
         }
+        // Sub-quantum empirical fast path: when recent Young cycles had tiny
+        // dirty-card & copy volume (<= 512 cards, <= 256 KiB copied, < 2.5%
+        // survival, <= 1 queued chunk, <= 128 MiB effective card span), finish
+        // directly on the already-running coordinator thread instead of waking
+        // sleeping helper workers that can stall at join behind mutators under
+        // OS scheduler contention.
+        size_t lastCards = atomic_load_explicit(
+            &heap->lastYoungCycleCardsScanned, memory_order_relaxed);
+        uint64_t lastCopied = atomic_load_explicit(&heap->lastYoungCopiedBytes,
+                                                   memory_order_relaxed);
+        if (yDone >= 2ULL && ySurv < 25ULL && lastCards <= 512U &&
+            lastCopied <= ((uint64_t)256U << 10) && qChunks <= 1U &&
+            effYoungCards <= 262144U &&
+            !atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed) &&
+            !atomic_load_explicit(&heap->chasingMode, memory_order_relaxed) &&
+            !atomic_load_explicit(&heap->stressEvacEnabled,
+                                  memory_order_relaxed) &&
+            !atomic_load_explicit(&heap->raceJitterEnabled,
+                                  memory_order_relaxed)) {
+            return 1;
+        }
         size_t units = regionUnits + qChunks;
         if (cardUnits > units)
             units = cardUnits;

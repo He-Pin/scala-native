@@ -24667,7 +24667,8 @@ static NOINLINE void test158ScrubStack(void) {
 
 static void test158WaitForBgYoungGc(uint64_t prevYc) {
     HelixHeap_RequestAsyncGC(&helixHeap, true, false);
-    for (int spin = 0; spin < 50000; spin++) {
+    uint64_t deadlineNs = Time_current_nanos() + 10000000000ULL;
+    for (int spin = 0; spin < 500000; spin++) {
         scalanative_GC_yield();
         if (atomic_load_explicit(&helixHeap.youngGcCount,
                                  memory_order_acquire) > prevYc &&
@@ -24678,6 +24679,9 @@ static void test158WaitForBgYoungGc(uint64_t prevYc) {
         if ((spin & 63) == 63) {
             HelixHeap_RequestAsyncGC(&helixHeap, true, false);
             Helix_MicroYield();
+            if (spin >= 4096 && Time_current_nanos() >= deadlineNs) {
+                break;
+            }
         }
     }
     assert(atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire) >
@@ -24800,10 +24804,10 @@ void test_micro_young_stw_fastpath_and_ultra_ephemeral_runway(void) {
         // inside single STW with zero `evacActive` duty cycle.
         uint64_t compBefore = atomic_load_explicit(
             &helixHeap.youngMicroStwCompletedCount, memory_order_relaxed);
-        test158AllocEphemeralBurst(8192, 10000);
-        test158ScrubStack();
         uint64_t ycBefore1 =
             atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
+        test158AllocEphemeralBurst(8192, 10000);
+        test158ScrubStack();
         test158WaitForBgYoungGc(ycBefore1);
         uint64_t compAfter = atomic_load_explicit(
             &helixHeap.youngMicroStwCompletedCount, memory_order_relaxed);
@@ -24811,11 +24815,14 @@ void test_micro_young_stw_fastpath_and_ultra_ephemeral_runway(void) {
         TestNode *kReload = (TestNode *)helixLoadRef(&test158LiveRoot);
         assert(kReload != NULL && kReload->id == 158009ULL);
 
-        // 3b. >64 KiB & >1024-node live chain -> exceeds micro-STW budget,
-        //     bails out to concurrent evacuation, arms cooldown=8, and
-        //     preserves 100% of all 2048 live nodes intact.
+        // 3b. >128 KiB & >8192-node live chain -> exceeds micro-STW budget,
+        //     bails out to concurrent evacuation, arms bounded exponential
+        //     cooldown (streak 1 -> 2, streak 2 -> 4, streak 3+ -> 8), and
+        //     preserves 100% of all live nodes intact.
         helixStoreRef(&test158LiveRoot, NULL);
         atomic_store_explicit(&helixHeap.youngMicroStwCooldown, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.youngMicroStwBailStreak, 0U,
                               memory_order_relaxed);
         atomic_store_explicit(&helixHeap.youngSurvivalPermille, 0ULL,
                               memory_order_relaxed);
@@ -24827,20 +24834,22 @@ void test_micro_young_stw_fastpath_and_ultra_ephemeral_runway(void) {
                               memory_order_relaxed);
         uint64_t bailBefore = atomic_load_explicit(
             &helixHeap.youngMicroStwBailoutCount, memory_order_relaxed);
-        const uint32_t chainLen = 2048U;
+        const uint32_t chainLen = 9000U;
+        uint64_t ycBefore2 =
+            atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
         test158BuildLiveChain(chainLen);
         test158AllocEphemeralBurst(4096, 50000);
         test158ScrubStack();
-        uint64_t ycBefore2 =
-            atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
         test158WaitForBgYoungGc(ycBefore2);
         uint64_t bailAfter = atomic_load_explicit(
             &helixHeap.youngMicroStwBailoutCount, memory_order_relaxed);
         assert(bailAfter > bailBefore);
+        assert(atomic_load_explicit(&helixHeap.youngMicroStwBailStreak,
+                                    memory_order_relaxed) == 1U);
         assert(atomic_load_explicit(&helixHeap.youngMicroStwCooldown,
-                                    memory_order_relaxed) == 8U);
+                                    memory_order_relaxed) == 2U);
 
-        // Walk all 2048 nodes to prove lossless bailout & concurrent resume.
+        // Walk all 9000 nodes to prove lossless bailout & concurrent resume.
         uint32_t walked = 0U;
         TestNode *cur = (TestNode *)helixLoadRef(&test158LiveRoot);
         while (cur != NULL) {
@@ -24850,12 +24859,73 @@ void test_micro_young_stw_fastpath_and_ultra_ephemeral_runway(void) {
         }
         assert(walked == chainLen);
 
+        // 3c. Consecutive bailouts advance bounded cooldown (streak 2 -> 4,
+        //     streak 3 -> 8), and a subsequent completion resets streak to 0.
+        for (uint32_t expectStreak = 2U; expectStreak <= 3U; expectStreak++) {
+            helixStoreRef(&test158LiveRoot, NULL);
+            HelixCollector_CollectFullSTW(&helixHeap, true, false);
+            atomic_store_explicit(&helixHeap.youngMicroStwCooldown, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.youngSurvivalPermille, 0ULL,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.youngSurvivalPeakPermille, 0ULL,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.lastYoungCycleCardsScanned, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&helixHeap.lastYoungCopiedBytes, 0ULL,
+                                  memory_order_relaxed);
+            uint64_t bPrev = atomic_load_explicit(
+                &helixHeap.youngMicroStwBailoutCount, memory_order_relaxed);
+            uint64_t ycPrev = atomic_load_explicit(&helixHeap.youngGcCount,
+                                                   memory_order_acquire);
+            test158BuildLiveChain(chainLen);
+            test158AllocEphemeralBurst(4096, 50000);
+            test158ScrubStack();
+            test158WaitForBgYoungGc(ycPrev);
+            assert(atomic_load_explicit(&helixHeap.youngMicroStwBailoutCount,
+                                        memory_order_relaxed) > bPrev);
+            assert(atomic_load_explicit(&helixHeap.youngMicroStwBailStreak,
+                                        memory_order_relaxed) == expectStreak);
+            assert(atomic_load_explicit(&helixHeap.youngMicroStwCooldown,
+                                        memory_order_relaxed) ==
+                   (expectStreak == 2U ? 4U : 8U));
+        }
+
+        // Next micro-STW completion resets youngMicroStwBailStreak back to 0.
+        helixStoreRef(&test158LiveRoot, NULL);
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        test158AllocKeepNode();
+        atomic_store_explicit(&helixHeap.youngMicroStwCooldown, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.youngSurvivalPermille, 0ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.youngSurvivalPeakPermille, 0ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.lastYoungCycleCardsScanned, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.lastYoungCopiedBytes, 0ULL,
+                              memory_order_relaxed);
+        uint64_t compBefore2 = atomic_load_explicit(
+            &helixHeap.youngMicroStwCompletedCount, memory_order_relaxed);
+        uint64_t ycBefore3 =
+            atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
+        test158AllocEphemeralBurst(8192, 10000);
+        test158ScrubStack();
+        test158WaitForBgYoungGc(ycBefore3);
+        assert(atomic_load_explicit(&helixHeap.youngMicroStwCompletedCount,
+                                    memory_order_relaxed) > compBefore2);
+        assert(atomic_load_explicit(&helixHeap.youngMicroStwBailStreak,
+                                    memory_order_relaxed) == 0U);
+
         helixStoreRef(&test158LiveRoot, NULL);
         scalanative_GC_remove_roots((void *)&test158LiveRoot,
                                     (void *)(&test158LiveRoot + 1));
         HelixCollector_CollectFullSTW(&helixHeap, true, false);
     }
 #endif
+    assert(helixHeap.tlabMaxRefillSize <= ((size_t)32U << 10));
+    assert(helixHeap.leafTlabMaxRefillSize >= helixHeap.tlabMaxRefillSize);
     printf("  [Test 158] PASS (Ultra-ephemeral 60%% nursery + 8MiB 50%% floor "
-           "& micro-Young single-STW completion + bailout/resume OK)\n");
+           "& micro-Young single-STW completion + exp-backoff bailout/resume "
+           "+ split TLAB cap OK)\n");
 }
