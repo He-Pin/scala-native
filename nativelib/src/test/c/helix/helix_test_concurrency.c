@@ -4010,11 +4010,6 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
         HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, oldWeakR));
 
     // Arm BOTH HELIX_CSET_OLD and HELIX_CSET_YOUNG simultaneously!
-    // Pin tenuringThreshold >= 2 so age-0 `yElem` evacuates to SURVIVOR
-    // (keeping an Old->Young edge for `dstCard17 == HELIX_CARD_YOUNG_ONLY`)
-    // even if prior adaptive tenuring dropped the threshold to 1.
-    uint8_t savedTenuring = helixHeap.tenuringThreshold;
-    helixHeap.tenuringThreshold = HELIX_PROMOTION_AGE;
     HelixActivePool_ResetSlots(&helixHeap.activeOldCopyPool);
     HelixActivePool_ResetSlots(&helixHeap.activeSurvivorCopyPool);
     helixHeap.csetTable[oldArrR] = HELIX_CSET_OLD;
@@ -4136,7 +4131,6 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
     verifyNode(healedWeakOld, 340001ULL);
 
     // Clean up synthetic unit test state before Part B.
-    helixHeap.tenuringThreshold = savedTenuring;
     helixHeap.oldGroupCardSnapshot[srcCard17] = 0;
     HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
     HelixWorkQueue_Clear(&helixHeap.youngWeakRefQueue);

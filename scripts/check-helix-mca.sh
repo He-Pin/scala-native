@@ -46,6 +46,9 @@ cat >"$HARNESS_C" <<'EOF'
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define HELIX_MCA_BEGIN(name) __asm__ volatile("// LLVM-MCA-BEGIN " #name ::: "memory")
 #define HELIX_MCA_END(name) __asm__ volatile("// LLVM-MCA-END " #name ::: "memory")
+#elif defined(__arm__) || defined(_M_ARM)
+#define HELIX_MCA_BEGIN(name) __asm__ volatile("@ LLVM-MCA-BEGIN " #name ::: "memory")
+#define HELIX_MCA_END(name) __asm__ volatile("@ LLVM-MCA-END " #name ::: "memory")
 #else
 #define HELIX_MCA_BEGIN(name) __asm__ volatile("# LLVM-MCA-BEGIN " #name ::: "memory")
 #define HELIX_MCA_END(name) __asm__ volatile("# LLVM-MCA-END " #name ::: "memory")
@@ -283,7 +286,7 @@ ends = {}
 cur = None
 for raw in text.splitlines():
     line = raw.strip()
-    m_beg = re.search(r"(?:;|//|#)\s*LLVM-MCA-BEGIN\s+(\S+)", line)
+    m_beg = re.search(r"(?:;|//|#|@)\s*LLVM-MCA-BEGIN\s+(\S+)", line)
     if m_beg:
         name = m_beg.group(1)
         begins[name] = begins.get(name, 0) + 1
@@ -291,7 +294,7 @@ for raw in text.splitlines():
         cur = name
         regions[cur] = []
         continue
-    m_end = re.search(r"(?:;|//|#)\s*LLVM-MCA-END\s+(\S+)", line)
+    m_end = re.search(r"(?:;|//|#|@)\s*LLVM-MCA-END\s+(\S+)", line)
     if m_end:
         name = m_end.group(1)
         ends[name] = ends.get(name, 0) + 1
@@ -308,6 +311,7 @@ for raw in text.splitlines():
         or line.startswith(".")
         or line.startswith(";")
         or line.startswith("#")
+        or line.startswith("@")
         or line.startswith("//")
         or line.endswith(":")
     ):
@@ -323,32 +327,34 @@ assert cur is None, f"Unclosed MCA region `{cur}` at EOF!"
 #   - scalar: portable C11 fallback platforms (RISC-V/PPC64/etc.)
 expected = {
     "helix_card_write_barrier": (8, False),
-    "helix_in_heap_mask4": (36, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_in_heap_mask8": (68, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_filter_compressed16": (72, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_span_popcount16": (64, mode in ("arm64", "x86_64-avx2")),
-    "helix_delta_dirty_mask64": (72, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_crdt_nonzero_mask16": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_find_aligned_run4": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_sketch_halve64b": (180 if mode == "scalar" else 56, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_dead_alloc_mask8": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_intersect_bitmap8_stw": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_prune_pinned_bitmap8_stw": (175, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_xor_diff_or64": (125, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_span_diff_and_mark": (115, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_find_next_dirty_card": (135, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_find_next_dirty_card_pair": (165, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_find_next_dirty_card_triple": (210, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_merge_card_line64": (180, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_clear_snap_extract_dirty64": (95, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_stream_zero64b": (84, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
-    "helix_clear_if_dirty64b": (80 if mode == "scalar" else 36, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_in_heap_mask4": (36, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_in_heap_mask8": (68, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_filter_compressed16": (72, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_span_popcount16": (64, mode in ("arm64", "armv7-neon", "x86_64-avx2")),
+    "helix_delta_dirty_mask64": (72, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_crdt_nonzero_mask16": (64, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_find_aligned_run4": (64, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_sketch_halve64b": (180 if mode == "scalar" else 56, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_dead_alloc_mask8": (64, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_intersect_bitmap8_stw": (64, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_prune_pinned_bitmap8_stw": (175, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_xor_diff_or64": (125, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_span_diff_and_mark": (115, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_find_next_dirty_card": (160 if mode == "armv7-neon" else 135, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_find_next_dirty_card_pair": (185 if mode == "armv7-neon" else 165, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_find_next_dirty_card_triple": (220 if mode == "armv7-neon" else 210, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_merge_card_line64": (180, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_clear_snap_extract_dirty64": (95, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_stream_zero64b": (84, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
+    "helix_clear_if_dirty64b": (80 if mode == "scalar" else 36, mode in ("arm64", "armv7-neon", "x86_64-sse2", "x86_64-avx2")),
 }
 
 # Require genuine vector compute/compare/bitmask instructions (not pure loads
 # or moves like movdqu/movaps/vmovdqu/ldr/ldp that scalar code can emit).
 if mode == "arm64":
     simd_regex = r"\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr|movi)\b.*\bv[0-9]+\b|\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr|movi)\.[0-9]+[bhsd]\b.*\bv[0-9]+\b|\bstnp\b.*\bq[0-9]+\b"
+elif mode == "armv7-neon":
+    simd_regex = r"\b(vorr|vbic|vand|veor|vcnt|vpadd|vpaddl|vsub|vadd|vcgt|vceq|vtst|vuzp|vshrn|vshr|vst1|vmov\.i)\b"
 elif mode == "x86_64-avx2":
     simd_regex = r"\b(vpxor|vpor|vpand|vpandn|vpcmpeqb|vpcmpeqd|vpmovmskb|vptest|vpcmpgtq|vpcmpgtd|vmovmskpd|vmovmskps|vpshufb|vpsadbw|vpsrlq|vpsrlw|vmovntdq|vmovntps)\b"
 elif mode == "x86_64-sse2":
@@ -387,6 +393,13 @@ TMPDIR="$OUT_DIR" "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
 case "$ARCH" in
   arm64|aarch64)
     verify_asm "$HARNESS_S" "arm64"
+    ;;
+  armv7*|armhf)
+    if TMPDIR="$OUT_DIR" "$CC" -dM -E - </dev/null | grep -q "__ARM_NEON"; then
+      verify_asm "$HARNESS_S" "armv7-neon"
+    else
+      verify_asm "$HARNESS_S" "scalar"
+    fi
     ;;
   x86_64|amd64)
     verify_asm "$HARNESS_S" "x86_64-sse2"
