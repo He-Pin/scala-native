@@ -2161,6 +2161,62 @@ HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
     }
 }
 
+NOINLINE void helix_visitCardObjectInOldCSetForYoung(
+    HelixHeap *heap, Object *srcObj, uintptr_t cardStart, uintptr_t cardEnd,
+    bool checkOverlap, bool includeSoftReferent, HelixSlotVisitor visitor,
+    YoungSlotCtx *yctx) {
+    uintptr_t h = HelixObject_LoadHeaderAcquire(srcObj);
+    if (UNLIKELY(h == 0))
+        return;
+    if (HelixObject_IsForwardedWord(h)) {
+        Object *first = HelixObject_ForwardedAddr(h);
+        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, first)))
+            return;
+        Object *copy = HelixObject_ResolveForwarded(first);
+        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, copy)))
+            return;
+        uintptr_t ch = HelixObject_LoadHeaderAcquire(copy);
+        if (UNLIKELY(ch == 0 || HelixObject_IsForwardedWord(ch)))
+            return;
+        size_t sz = HelixObject_SizeFromHeader(copy, ch);
+        uintptr_t srcAddr = (uintptr_t)srcObj;
+        if (checkOverlap && srcAddr + sz <= cardStart)
+            return;
+        size_t loOff =
+            (cardStart > srcAddr) ? (size_t)(cardStart - srcAddr) : 0U;
+        size_t hiOff = (cardEnd > srcAddr) ? (size_t)(cardEnd - srcAddr) : 0U;
+        if (hiOff > sz)
+            hiOff = sz;
+        if (loOff >= hiOff)
+            return;
+        bool savedDirect = false;
+        size_t savedLastCard = SIZE_MAX;
+        if (yctx != NULL) {
+            savedDirect = yctx->markSlotCardDirectly;
+            savedLastCard = yctx->lastDirtyCard;
+            yctx->markSlotCardDirectly = true;
+            yctx->lastDirtyCard = SIZE_MAX;
+        }
+        uintptr_t copyAddr = (uintptr_t)copy;
+        visitObjectPreciseSlotsRangeWithHeader(
+            heap, copy, ch, copyAddr + loOff, copyAddr + hiOff,
+            includeSoftReferent, HELIX_VISIT_YOUNG_CARD, visitor, (void *)yctx);
+        if (yctx != NULL) {
+            yctx->markSlotCardDirectly = savedDirect;
+            yctx->lastDirtyCard = savedLastCard;
+        }
+        return;
+    }
+    if (checkOverlap) {
+        size_t sz = HelixObject_SizeFromHeader(srcObj, h);
+        if ((uintptr_t)srcObj + sz <= cardStart)
+            return;
+    }
+    visitObjectPreciseSlotsRangeWithHeader(
+        heap, srcObj, h, cardStart, cardEnd, includeSoftReferent,
+        HELIX_VISIT_YOUNG_CARD, visitor, (void *)yctx);
+}
+
 void helix_scanYoungRangePreciseSlotsEx(
     HelixHeap *heap, uint32_t rIdx, uintptr_t rangeStart, uintptr_t rangeEnd,
     uintptr_t scanLimit, bool includeSoftReferent, HelixSlotVisitMode mode,

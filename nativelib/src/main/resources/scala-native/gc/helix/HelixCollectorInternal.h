@@ -667,62 +667,10 @@ HELIX_INTERNAL void helix_scanYoungRangePreciseSlots(
 // card's relative byte interval [loOff, hiOff) onto the canonical Old To-Space
 // copy `copy` and dirty `copy`'s own card on surviving Young refs (covers both
 // normal objects and cross-card reference arrays without leaking stale refs).
-static inline NOINLINE void
-visitCardObjectInOldCSetForYoung(HelixHeap *heap, Object *srcObj,
-                                 uintptr_t cardStart, uintptr_t cardEnd,
-                                 bool checkOverlap, bool includeSoftReferent,
-                                 HelixSlotVisitor visitor, YoungSlotCtx *yctx) {
-    uintptr_t h = HelixObject_LoadHeaderAcquire(srcObj);
-    if (UNLIKELY(h == 0))
-        return;
-    if (HelixObject_IsForwardedWord(h)) {
-        Object *first = HelixObject_ForwardedAddr(h);
-        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, first)))
-            return;
-        Object *copy = HelixObject_ResolveForwarded(first);
-        if (UNLIKELY(!HelixHeap_ContainsPtr(heap, copy)))
-            return;
-        uintptr_t ch = HelixObject_LoadHeaderAcquire(copy);
-        if (UNLIKELY(ch == 0 || HelixObject_IsForwardedWord(ch)))
-            return;
-        size_t sz = HelixObject_SizeFromHeader(copy, ch);
-        uintptr_t srcAddr = (uintptr_t)srcObj;
-        if (checkOverlap && srcAddr + sz <= cardStart)
-            return;
-        size_t loOff =
-            (cardStart > srcAddr) ? (size_t)(cardStart - srcAddr) : 0U;
-        size_t hiOff = (cardEnd > srcAddr) ? (size_t)(cardEnd - srcAddr) : 0U;
-        if (hiOff > sz)
-            hiOff = sz;
-        if (loOff >= hiOff)
-            return;
-        bool savedDirect = false;
-        size_t savedLastCard = SIZE_MAX;
-        if (yctx != NULL) {
-            savedDirect = yctx->markSlotCardDirectly;
-            savedLastCard = yctx->lastDirtyCard;
-            yctx->markSlotCardDirectly = true;
-            yctx->lastDirtyCard = SIZE_MAX;
-        }
-        uintptr_t copyAddr = (uintptr_t)copy;
-        visitObjectPreciseSlotsRangeWithHeader(
-            heap, copy, ch, copyAddr + loOff, copyAddr + hiOff,
-            includeSoftReferent, HELIX_VISIT_YOUNG_CARD, visitor, (void *)yctx);
-        if (yctx != NULL) {
-            yctx->markSlotCardDirectly = savedDirect;
-            yctx->lastDirtyCard = savedLastCard;
-        }
-        return;
-    }
-    if (checkOverlap) {
-        size_t sz = HelixObject_SizeFromHeader(srcObj, h);
-        if ((uintptr_t)srcObj + sz <= cardStart)
-            return;
-    }
-    visitObjectPreciseSlotsRangeWithHeader(
-        heap, srcObj, h, cardStart, cardEnd, includeSoftReferent,
-        HELIX_VISIT_YOUNG_CARD, visitor, (void *)yctx);
-}
+HELIX_INTERNAL NOINLINE void helix_visitCardObjectInOldCSetForYoung(
+    HelixHeap *heap, Object *srcObj, uintptr_t cardStart, uintptr_t cardEnd,
+    bool checkOverlap, bool includeSoftReferent, HelixSlotVisitor visitor,
+    YoungSlotCtx *yctx);
 
 // Iterate every valid published object overlapping 512B card `cardIdx`,
 // invoking `visitor` on all precise reference slots falling inside that card.
@@ -818,7 +766,7 @@ scanCardPreciseSlotsEx(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
             if (!filterLiveOld || (uintptr_t)prevObj >= prevTams ||
                 HelixBitmap_Test(&heap->liveBitmap, prevGranule)) {
                 if (UNLIKELY(isOldCSetForYoung)) {
-                    visitCardObjectInOldCSetForYoung(
+                    helix_visitCardObjectInOldCSetForYoung(
                         heap, prevObj, cardStart, cardEnd, true,
                         includeSoftReferent, visitor, (YoungSlotCtx *)ctx);
                 } else {
@@ -850,9 +798,9 @@ scanCardPreciseSlotsEx(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
                                        splitGranule, &found)) {
             Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
             if (UNLIKELY(isOldCSetForYoung)) {
-                visitCardObjectInOldCSetForYoung(heap, obj, cardStart, cardEnd,
-                                                 false, includeSoftReferent,
-                                                 visitor, (YoungSlotCtx *)ctx);
+                helix_visitCardObjectInOldCSetForYoung(
+                    heap, obj, cardStart, cardEnd, false, includeSoftReferent,
+                    visitor, (YoungSlotCtx *)ctx);
             } else {
                 visitObjectPreciseSlotsRange(heap, obj, cardStart, cardEnd,
                                              includeSoftReferent, mode, visitor,
@@ -866,9 +814,9 @@ scanCardPreciseSlotsEx(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
                                    &found)) {
         Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
         if (UNLIKELY(isOldCSetForYoung)) {
-            visitCardObjectInOldCSetForYoung(heap, obj, cardStart, cardEnd,
-                                             false, includeSoftReferent,
-                                             visitor, (YoungSlotCtx *)ctx);
+            helix_visitCardObjectInOldCSetForYoung(
+                heap, obj, cardStart, cardEnd, false, includeSoftReferent,
+                visitor, (YoungSlotCtx *)ctx);
         } else {
             visitObjectPreciseSlotsRange(heap, obj, cardStart, cardEnd,
                                          includeSoftReferent, mode, visitor,
