@@ -98,9 +98,14 @@ typedef struct Seen {
 __attribute__((no_sanitize("address", "thread"))) static void
 look(void *ctx, void *low, void *high) {
     Seen *seen = (Seen *)ctx;
-    if (low >= walkedFrom)
+#ifndef SN_ASAN
+    assert(walkedFrom != NULL);
+#endif
+    // A stack with a fake stack of AddressSanitizer is not walked, but scanned
+    // word by word from bottom to top.
+    if (walkedFrom != NULL && low >= walkedFrom)
         return;
-    assert(high <= walkedFrom);
+    assert(walkedFrom == NULL || high <= walkedFrom);
     for (uint64_t *word = (uint64_t *)low; word < (uint64_t *)high; word++)
         for (int i = 0; i < REGISTERS; i++)
             if (*word == seen->values[i])
