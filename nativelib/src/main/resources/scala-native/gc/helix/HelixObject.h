@@ -425,4 +425,29 @@ static inline bool HelixObject_IsResumedTracerOwner(const Object *obj) {
                                 memory_order_acquire) == 0U;
 }
 
+// A single-field immutable raw-pointer owner (`Ptr`, `CStructN`, `CArray`,
+// `CFuncPtrN`, etc.) whose sole `val` field is already initialized to a
+// non-null address strictly outside the immutable reserved GC heap range
+// `[heapBase, heapBase + heapMaxBytes)` can never reference any movable GC
+// region for its entire lifetime and needs zero `specialObjects` tracking.
+// Uninitialized (`w == 0`) objects and in-heap pointers
+// (`(w - heapBase) < heapMaxBytes`) return `false` so pre-constructor windows
+// and in-heap pins stay 100% sound.
+static inline bool HelixObject_IsPermanentOffHeapImmutableRawPtr(
+    uintptr_t heapBase, size_t heapMaxBytes, const Object *obj) {
+    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+    if (UNLIKELY(h == 0U || HelixObject_IsForwardedWord(h))) {
+        return false;
+    }
+    Rtti *rtti = HelixObject_RttiFromHeader(h);
+    if (!HelixObject_HasSingleRawPtrAt0(rtti) ||
+        !HelixObject_HasImmutableRawPtrFields(rtti) ||
+        Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)) {
+        return false;
+    }
+    uintptr_t w = atomic_load_explicit((_Atomic(uintptr_t) *)&obj->fields[0],
+                                       memory_order_acquire);
+    return w != 0U && (w - heapBase) >= (uintptr_t)heapMaxBytes;
+}
+
 #endif // HELIX_OBJECT_H

@@ -2515,8 +2515,15 @@ static uint64_t helix_minBytesForSkewCheck(const HelixHeap *heap,
     }
     case HELIX_TASK_OLD_MERGE_CARDS:
         return p * 16384ULL * (uint64_t)HELIX_CARD_SIZE;
-    case HELIX_TASK_RECLAIM_REGIONS:
-        return p * 8ULL * (uint64_t)heap->regionSize;
+    case HELIX_TASK_RECLAIM_REGIONS: {
+        // Metadata-only zeroing touches ~1.2%..5.7% of heap span (384 KiB..1.7
+        // MiB per 32 MiB region); require >= 1 GiB heap span per worker
+        // alongside the 8-region floor (matching `OLD_PRECLEAR_METADATA`) so
+        // sub-ms cold-wakeup jitter under CPU contention never false-alarms.
+        uint64_t regFloor = p * 8ULL * (uint64_t)heap->regionSize;
+        uint64_t bwFloor = p * (1024ULL << 20);
+        return regFloor > bwFloor ? regFloor : bwFloor;
+    }
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES:
     case HELIX_TASK_OLD_PRECLEAR_METADATA: {
         // Metadata-only sweeps touch only 1.56% (`OLD_ACCOUNT_LEAF_BYTES`) to

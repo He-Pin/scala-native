@@ -3746,8 +3746,25 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         size_t gStart = HelixHeap_GranuleIndex(heap, pBase);
                         size_t gCount =
                             heap->regionSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
-                        HelixBitmap_ClearAlignedRange(&heap->youngPinLiveBitmap,
-                                                      gStart, gStart + gCount);
+                        if (UNLIKELY(HelixRegion_HasFlag(
+                                r, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY))) {
+                            HelixBitmap_ClearAlignedRange(
+                                &heap->youngPinLiveBitmap, gStart,
+                                gStart + gCount);
+                        }
+#ifdef GC_ASSERTIONS
+                        else {
+                            size_t aw0 = gStart >> 6;
+                            size_t aw1 = (gStart + gCount) >> 6;
+                            for (size_t aw = aw0; aw < aw1; aw++) {
+                                assert(atomic_load_explicit(
+                                           &heap->youngPinLiveBitmap.words[aw],
+                                           memory_order_relaxed) == 0ULL);
+                            }
+                        }
+#endif
+                        HelixRegion_SetFlag(
+                            r, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY);
                         atomic_store_explicit(
                             (_Atomic(uint8_t) *)&heap->csetTable[i],
                             HELIX_CSET_YOUNG_PINNED, memory_order_seq_cst);
@@ -3761,6 +3778,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         // grabbed `transientPinCount`: back off cleanly to
                         // normal pinned Young handling via `seq_cst` exchange
                         // so any concurrent `CAS(3 -> 5)` is totally ordered.
+                        // Intentionally keep `YOUNG_PIN_BM_DIRTY` set in case
+                        // the racing FFI thread observed `YOUNG_PINNED` before
+                        // exchange and writes a bit after waking up.
                         dekkerBackoff = true;
                         (void)atomic_exchange_explicit(
                             (_Atomic(uint8_t) *)&heap->csetTable[i],
@@ -3781,8 +3801,25 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         size_t gStart = HelixHeap_GranuleIndex(heap, pBase);
                         size_t gCount =
                             heap->regionSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
-                        HelixBitmap_ClearAlignedRange(&heap->youngPinLiveBitmap,
-                                                      gStart, gStart + gCount);
+                        if (UNLIKELY(HelixRegion_HasFlag(
+                                r, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY))) {
+                            HelixBitmap_ClearAlignedRange(
+                                &heap->youngPinLiveBitmap, gStart,
+                                gStart + gCount);
+                        }
+#ifdef GC_ASSERTIONS
+                        else {
+                            size_t aw0 = gStart >> 6;
+                            size_t aw1 = (gStart + gCount) >> 6;
+                            for (size_t aw = aw0; aw < aw1; aw++) {
+                                assert(atomic_load_explicit(
+                                           &heap->youngPinLiveBitmap.words[aw],
+                                           memory_order_relaxed) == 0ULL);
+                            }
+                        }
+#endif
+                        HelixRegion_SetFlag(
+                            r, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY);
                         HelixRegion_ClearCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
                         atomic_store_explicit(
                             (_Atomic(uint8_t) *)&heap->csetTable[i],
@@ -3805,7 +3842,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         // Racing Unmanaged/FFI thread acquired an explicit pin:
                         // restore cycle pin and fall back cleanly to
                         // `YOUNG_FULL_SCAN` via `seq_cst` exchange so any
-                        // concurrent `CAS(3 -> 5)` is totally ordered.
+                        // concurrent `CAS(3 -> 5)` is totally ordered. Keep
+                        // `YOUNG_PIN_BM_DIRTY` set for any racing FFI write.
                         dekkerBackoff = true;
                         (void)atomic_exchange_explicit(
                             (_Atomic(uint8_t) *)&heap->csetTable[i],
@@ -4783,6 +4821,12 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 if (!f2aItems[k].conservativeKeep) {
                     uint32_t i = nlEntries[k] & 0x3FFFFFFFU;
                     HelixRegion *pr = &heap->regions[i];
+                    // Uncontended Phase F2a (`!conservativeKeep`): zero FFI
+                    // threads won `CAS(3 -> 5)` before `exchange(NONE)` and
+                    // `helixPrunePinnedF2aWordRange` cleared every bit in
+                    // `[wStart, wEnd)`, so `youngPinLiveBitmap[i]` is clean.
+                    HelixRegion_ClearFlag(pr,
+                                          HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY);
                     atomic_store_explicit(&pr->bitmapState, HELIX_BM_FULL,
                                           memory_order_release);
                     if (atomic_load_explicit(&f2aItems[k].anyLive,
@@ -4810,6 +4854,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 bool anyLive = helixPrunePinnedF2aWordRange(
                     heap, wStart, wEnd, conservativeKeep, hasOldLiveBm);
                 if (!conservativeKeep) {
+                    HelixRegion_ClearFlag(pr,
+                                          HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY);
                     atomic_store_explicit(&pr->bitmapState, HELIX_BM_FULL,
                                           memory_order_release);
                     if (anyLive) {
@@ -4828,8 +4874,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // dual-bitmap pruning so late-rescued `!LEAF` regions never lose live
     // special entries while exact-pruned dead siblings are removed cleanly
     // before `HelixVerify_CheckSTW`.
+    uint64_t fySpecT0 = dbgTiming ? Time_current_nanos() : 0ULL;
     helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_YOUNG, true,
                                           HELIX_CYCLE_PIN_YOUNG);
+    uint64_t fySpecT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     // Pure 3-state 1C+ anti-snowball: this Young GC (`csetCount > 0`) has
     // completed scanning `oldGroupCardSnapshot` and re-dirtying every
@@ -5073,6 +5121,12 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                             }
                         }
                     }
+                    // Uncontended LEAF sweep (`!conservativeKeep`): Dekker
+                    // `seq_cst` guarantees zero racing Unmanaged/FFI threads
+                    // can write `youngPinLiveBitmap` after `exchange(NONE)`,
+                    // and every written word in `[wStart, wEnd)` is now zero.
+                    HelixRegion_ClearFlag(pr,
+                                          HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY);
                     uint32_t livePinCount = atomic_load_explicit(
                         &pr->permanentPinCount, memory_order_seq_cst);
                     uint32_t liveTransPins = atomic_load_explicit(
@@ -5792,47 +5846,56 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     if (UNLIKELY(dbgTiming && !concurrentYoungWeak &&
                  (fyT5 - fyT0) >=
                      (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
+        uint64_t fySpecNs =
+            (fySpecT1 >= fySpecT0) ? (fySpecT1 - fySpecT0) : 0ULL;
+        uint64_t fyTailNs = (fyT5 >= fyT4) ? (fyT5 - fyT4) : 0ULL;
+        uint64_t fyRecNs =
+            (fyTailNs >= fySpecNs) ? (fyTailNs - fySpecNs) : 0ULL;
         if (diagThreshY > 0ULL) {
             fprintf(stderr,
                     "[HELIX_DIAG_FY] total=%.3fms evac=%.3fms rescue=%.3fms "
-                    "weak=%.3fms coOld=%.3fms reclaim=%.3fms coRun=%d "
-                    "emPin=%u reclaimed=%u cset=%u free0=%u freePreRec=%u "
-                    "oldGrp=%d copyKB=%llu promoKB=%llu evacW=%u "
+                    "weak=%.3fms coOld=%.3fms spec=%.3fms reclaim=%.3fms "
+                    "coRun=%d emPin=%u reclaimed=%u cset=%u free0=%u "
+                    "freePreRec=%u oldGrp=%d copyKB=%llu promoKB=%llu evacW=%u "
                     "evacChunks=%zu\n",
                     (double)(fyT5 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
                     (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
-                    (double)(fyT4 - fyT3) / 1e6, (double)(fyT5 - fyT4) / 1e6,
-                    (int)coRunningOldMark, emergencyPinnedYoung, reclaimed,
-                    csetCount, freeNow, freeBeforeReclaim,
-                    (int)coRunningOldGroup,
+                    (double)(fyT4 - fyT3) / 1e6, (double)fySpecNs / 1e6,
+                    (double)fyRecNs / 1e6, (int)coRunningOldMark,
+                    emergencyPinnedYoung, reclaimed, csetCount, freeNow,
+                    freeBeforeReclaim, (int)coRunningOldGroup,
                     (unsigned long long)(copiedBytes >> 10),
                     (unsigned long long)(promotedBytes >> 10), diagFyEvacW,
                     diagFyEvacChunks);
         } else {
             GC_LOG_DEBUG(
                 "Helix Finish-Young STW slow (%.3fms): evac=%.3fms "
-                "rescue=%.3fms weak=%.3fms coOld=%.3fms reclaim=%.3fms "
-                "coRun=%d",
+                "rescue=%.3fms weak=%.3fms coOld=%.3fms spec=%.3fms "
+                "reclaim=%.3fms coRun=%d",
                 (double)(fyT5 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
                 (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
-                (double)(fyT4 - fyT3) / 1e6, (double)(fyT5 - fyT4) / 1e6,
-                (int)coRunningOldMark);
+                (double)(fyT4 - fyT3) / 1e6, (double)fySpecNs / 1e6,
+                (double)fyRecNs / 1e6, (int)coRunningOldMark);
         }
     } else if (UNLIKELY(dbgTiming && concurrentYoungWeak && ryT0 > 0ULL &&
                         fyT5 >= ryT0 &&
                         (fyT5 - ryT0) >=
                             (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
+        uint64_t fySpecNs =
+            (fySpecT1 >= fySpecT0) ? (fySpecT1 - fySpecT0) : 0ULL;
         if (diagThreshY > 0ULL) {
             fprintf(stderr,
-                    "[HELIX_DIAG_RY] total=%.3fms coRun=%d emPin=%u "
-                    "reclaimed=%u scrub=%u\n",
-                    (double)(fyT5 - ryT0) / 1e6, (int)coRunningOldMark,
-                    emergencyPinnedYoung, reclaimed, scrubCount);
+                    "[HELIX_DIAG_RY] total=%.3fms spec=%.3fms coRun=%d "
+                    "emPin=%u reclaimed=%u scrub=%u\n",
+                    (double)(fyT5 - ryT0) / 1e6, (double)fySpecNs / 1e6,
+                    (int)coRunningOldMark, emergencyPinnedYoung, reclaimed,
+                    scrubCount);
         } else {
-            GC_LOG_DEBUG("Helix Reclaim-Young STW slow (%.3fms): coRun=%d "
-                         "emPin=%u reclaimed=%u scrub=%u",
-                         (double)(fyT5 - ryT0) / 1e6, (int)coRunningOldMark,
-                         emergencyPinnedYoung, reclaimed, scrubCount);
+            GC_LOG_DEBUG("Helix Reclaim-Young STW slow (%.3fms): spec=%.3fms "
+                         "coRun=%d emPin=%u reclaimed=%u scrub=%u",
+                         (double)(fyT5 - ryT0) / 1e6, (double)fySpecNs / 1e6,
+                         (int)coRunningOldMark, emergencyPinnedYoung, reclaimed,
+                         scrubCount);
         }
     }
     if (UNLIKELY(diagThreshY > 0ULL)) {
