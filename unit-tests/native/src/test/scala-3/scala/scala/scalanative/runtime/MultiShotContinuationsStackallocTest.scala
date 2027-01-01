@@ -62,6 +62,29 @@ object MultiShotContinuationsStackallocTest:
       sum += read(p + 3)
     sum
 
+  /* LLVM addresses the locals of a frame this large through a register on
+   * AArch64, which holds an address of the frame across the suspend.
+   */
+  @noinline def conditionalStackallocsInLargeFrame()(using
+      BoundaryLabel[Long]
+  ): Long =
+    var sum = 0L
+    if enabled then
+      val p = stackalloc[Long](16)
+      val q = stackalloc[Long](16)
+      val r = stackalloc[Long]()
+      !r = read(p + 15) + read(q + 15) // zeroed
+      sum += read(r)
+    val x = suspend[Int, Long] { k => resumeWith = k; -1L }
+    if enabled then
+      val p = stackalloc[Long](16)
+      val q = stackalloc[Long](16)
+      sum += read(p + 15) + read(q + 15) // zeroed
+      p(3) = x.toLong
+      q(4) = x.toLong
+      sum += read(p + 3) + read(q + 4)
+    sum
+
   /* Has no exception handlers, so that it is optimized in release mode. The
    * optimizer guards the stack allocations done in the loop with a stack
    * state restored in each iteration.
@@ -101,6 +124,13 @@ class MultiShotContinuationsStackallocTest:
       assertEquals(16L, resumeWith(1))
       assertEquals(17L, resumeDeeper(50, resumeWith, 2))
       assertEquals(18L, resumeWith(3))
+
+  @Test def conditionalStackallocsInLargeFrameAroundSuspend(): Unit =
+    if isMultiShotContinuationsSupported then
+      assertEquals(-1L, boundary[Long](conditionalStackallocsInLargeFrame()))
+      assertEquals(2L, resumeWith(1))
+      assertEquals(4L, resumeDeeper(50, resumeWith, 2))
+      assertEquals(6L, resumeWith(3))
 
   @Test def stackallocInLoopWithSuspend(): Unit =
     if isMultiShotContinuationsSupported then
