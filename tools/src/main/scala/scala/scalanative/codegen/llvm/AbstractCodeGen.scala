@@ -39,23 +39,25 @@ private[codegen] object AbstractCodeGen {
    *  (and ELF when globals carry redzones), ASan inserts poisoned redzones
    *  between entries, so section iterators must omit `sanitize_address`.
    */
-  private def readsStaticListSection(insts: Seq[nir.Inst]): Boolean =
-    insts.exists {
-      case nir.Inst.Let(
-            _,
-            nir.Op.Call(_, nir.Val.Global(nir.Global.Member(owner, sig), _), _),
-            _
-          ) =>
+  private def readsStaticListSection(insts: Seq[nir.Inst]): Boolean = {
+    def isReader(callee: nir.Val): Boolean = callee match {
+      case nir.Val.Global(nir.Global.Member(owner, sig), _) =>
         sig.unmangled match {
           case nir.Sig.Extern(name) =>
             StaticListSectionExterns.contains(name)
-          case nir.Sig.Method("stringListSection", _, _)
-              if owner == ProxyGlobal =>
-            true
+          case nir.Sig.Method("stringListSection", _, _) =>
+            owner == ProxyGlobal
           case _ => false
         }
       case _ => false
     }
+    insts.exists {
+      case nir.Inst.Let(_, nir.Op.Call(_, callee, _), _) => isReader(callee)
+      // The callee of a resolved method, which the call takes from a local
+      case nir.Inst.Let(_, nir.Op.Copy(callee), _) => isReader(callee)
+      case _                                       => false
+    }
+  }
 
   private final case class ConstantKey(
       value: nir.Val,
