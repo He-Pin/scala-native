@@ -1669,7 +1669,7 @@ private[scalanative] object HelixLoopVersioning {
 
         fastClusters += FastClusterRecord(
           fastHeaderId = fastHeaderId,
-          blockIds = fastBMap.values.toSet + fastLatchL,
+          blockIds = fastBMap.values.toSet,
           fastSetupLOpt = if (plan.needsAnyBarrierGate) Some(postHoistSetupL) else None,
           hasMustNotEvac = markEvac,
           hasMustNotMarking = markMarking,
@@ -2913,6 +2913,23 @@ private[scalanative] object HelixLoopVersioning {
                   forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
                 case nir.Op.As(_, nir.Val.Local(sid, _)) =>
                   forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                case nir.Op.Insert(aggr, value, _) =>
+                  aggr match {
+                    case nir.Val.Local(sid, _) =>
+                      forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                    case _ => ()
+                  }
+                  value match {
+                    case nir.Val.Local(sid, _) =>
+                      forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                    case _ => ()
+                  }
+                case nir.Op.Extract(nir.Val.Local(sid, _), _) =>
+                  forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                case nir.Op.Field(nir.Val.Local(sid, _), _) =>
+                  forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
+                case nir.Op.Elem(_, nir.Val.Local(sid, _), _) =>
+                  forwardDeps.getOrElseUpdate(sid, mutable.Set.empty) += dstId
                 case nir.Op.Varstore(_, nir.Val.Local(sid, _)) =>
                   escaped += sid
                 case nir.Op.Store(_, _, nir.Val.Local(sid, _), _, _, _) =>
@@ -3206,6 +3223,9 @@ private[scalanative] object HelixLoopVersioning {
             case _ =>
               return None
           }
+          if (thenNext.id == defBlkId || elseNext.id == defBlkId || thenNext.id == elseNext.id) {
+            return None
+          }
 
           def mentionsLid(args: Seq[nir.Val]): Boolean =
             args.exists {
@@ -3239,9 +3259,10 @@ private[scalanative] object HelixLoopVersioning {
           }
           var rootCondId = ifCondId
           var condInverted = false
+          val maxUnwrapSteps = localLetOpsInDefBlk.size
           var unwrapSteps = 0
           var unwrapping = true
-          while (unwrapping && unwrapSteps < 8) {
+          while (unwrapping && unwrapSteps <= maxUnwrapSteps) {
             unwrapSteps += 1
             localLetOpsInDefBlk.get(rootCondId) match {
               case Some(nir.Op.Copy(nir.Val.Local(inner, _))) =>

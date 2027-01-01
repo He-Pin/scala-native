@@ -1367,8 +1367,10 @@ private[scalanative] object HelixBarrierVerifier {
       if (isPtrtointStore) return false
       def isImmortalValChain(v0: nir.Val): Boolean = {
         var cur = v0
+        val maxSteps = defOps.size
         var steps = 0
-        while (steps < 8) {
+        var done = false
+        while (!done && steps <= maxSteps) {
           if (isHelixConstantNonHeap(cur) ||
               progAnalysis.isImmortalOrOffHeapType(cur.ty)) {
             return true
@@ -1400,10 +1402,10 @@ private[scalanative] object HelixBarrierVerifier {
                   cur = inner
                   steps += 1
                 case _ =>
-                  steps = 8
+                  done = true
               }
             case _ =>
-              steps = 8
+              done = true
           }
         }
         false

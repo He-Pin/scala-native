@@ -12019,4 +12019,335 @@ class HelixLoweringTest extends CodeGenSpec {
         )
     }
   }
+
+  @Test def helixWave3VerifierAndLoopVersioningSoundnessContract(): Unit = {
+    import scala.concurrent.Await
+    import scala.concurrent.duration._
+    import scala.scalanative.build.BuildThreads.Implicits.global
+
+    val sources = Map(
+      "Main.scala" ->
+        """|final class W3Node(val v: Int, var next: W3Node)
+           |final class W3Cell(var value: AnyRef)
+           |object W3Singleton
+           |object Main {
+           |  @noinline def walkList(head: W3Node): Int = {
+           |    var cur = head
+           |    var sum = 0
+           |    while (cur != null) {
+           |      sum += cur.v
+           |      cur = cur.next
+           |    }
+           |    sum
+           |  }
+           |  @noinline def storeImmortal(c: W3Cell): Unit = {
+           |    c.value = "wave3-static-literal"
+           |  }
+           |  def main(args: Array[String]): Unit = {
+           |    val n2 = new W3Node(2, null)
+           |    val n1 = new W3Node(1, n2)
+           |    val c = new W3Cell(W3Singleton)
+           |    storeImmortal(c)
+           |    println((walkList(n1), c.value))
+           |  }
+           |}
+           |""".stripMargin
+    )
+
+    def findDefn(defns: Seq[nir.Defn], method: String): nir.Defn.Define =
+      defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name.owner == nir.Global.Top("Main$") &&
+                (d.name.sig.unmangled match {
+                  case nir.Sig.Method(`method`, _, _) => true
+                  case _                              => false
+                }) =>
+            d
+        }
+        .getOrElse(sys.error(s"missing Main$$.$method"))
+
+    def hasExternCall(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+
+    // Part 1 & 2 & 3: Compressed MT ReleaseFast
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withBaseName("Main")
+        .withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) { (config, optimized) =>
+      val proxies =
+        GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+      implicit val platform: PlatformInfo = PlatformInfo(config)
+      implicit val metadata: Metadata =
+        new Metadata(optimized, config, proxies)
+      implicit val logger: build.Logger = config.logger
+
+      val origGenerated = Generate(
+        build.ScalaNative.encodedMainClass(config),
+        optimized.defns ++ proxies
+      )
+      val loweredDefns =
+        Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+      // (1) Mode 3b uncounted MT loop: fastLatchL excluded from FastClusterRecord.blockIds
+      // so loop-carried `cur = cur.next` retains pin protection across strip-refill safepoint.
+      val walkOrig = findDefn(origGenerated, "walkList")
+      val walkLow = findDefn(loweredDefns, "walkList")
+      HelixBarrierVerifier.verify(walkLow, walkOrig.insts, walkLow.insts)
+      assertTrue(
+        "Mode 3b uncounted MT linked-list loop must retain pin_ref_reg protection",
+        hasExternCall(walkLow.insts, "scalanative_GC_helix_pin_ref_reg") ||
+          hasExternCall(
+            walkLow.insts,
+            "scalanative_GC_helix_pin_ref_reg_nonnull"
+          )
+      )
+
+      // (2) Val.Global with knownHeapOnly = true must NOT take heapOnly shortcut
+      val analysis = HelixLoweringAnalysis.analyze(_ => false, _ => true)
+      val compLow = new HelixCompressedLowering(metadata, () => analysis)
+      implicit val fresh: nir.Fresh = nir.Fresh()
+      implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+      implicit val scopeId: nir.ScopeId = nir.ScopeId.TopLevel
+      val encBuf = new nir.InstructionBuilder()
+      val staticGlobal =
+        nir.Val.Global(nir.Global.Top("W3Singleton$"), nir.Type.Ptr)
+      compLow.genEncodeCompressedRef(
+        encBuf,
+        origVal = staticGlobal,
+        storeVal = staticGlobal,
+        slotTy = nir.Rt.Object,
+        unwind = nir.Next.None,
+        needsPin = false,
+        knownNonNull = true,
+        knownHeapOnly = true
+      )
+      val encInsts = encBuf.toSeq
+      val loadedStaticBase = encInsts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Elem(
+                _,
+                _,
+                Seq(
+                  nir.Val.Int(0),
+                  HelixBarriers.GCHelixStateStaticDecodeBaseIdx
+                )
+              ),
+              _
+            ) =>
+          true
+        case _ => false
+      }
+      assertTrue(
+        s"genEncodeCompressedRef must force heapOnly=false for Val.Global even when knownHeapOnly=true:\n${encInsts.mkString("\n")}",
+        loadedStaticBase
+      )
+
+      // (3) Op.Insert aggregate escape in HelixLoopVersioning.forwardDeps must prevent
+      // marking the inserted reference load as iteration-confined.
+      val hl = new HelixLowering(
+        metadata,
+        () => analysis,
+        generateLocalVariables = false
+      )
+      val f2 = nir.Fresh()
+      val entryL = f2()
+      val hdrL = f2()
+      val bodyL = f2()
+      val latchL = f2()
+      val exitL = f2()
+      val arrParam = nir.Val.Local(
+        f2(),
+        nir.Type.Ref(
+          nir.Global.Top("scala.scalanative.runtime.ObjectArray"),
+          exact = true,
+          nullable = false
+        )
+      )
+      val nParam = nir.Val.Local(f2(), nir.Type.Int)
+      val idxParam = nir.Val.Local(f2(), nir.Type.Int)
+      val condId = f2()
+      val loadId = f2()
+      val structTy = nir.Type.StructValue(Seq(nir.Rt.Object, nir.Type.Int))
+      val agg1Id = f2()
+      val agg2Id = f2()
+      val hitId = f2()
+      val nextIdxId = f2()
+      val exitAggParam = nir.Val.Local(f2(), structTy)
+      val synthName = nir.Global
+        .Top("Main$")
+        .member(
+          nir.Sig.Method(
+            "synthInsertEscape",
+            Seq(arrParam.ty, nir.Type.Int, structTy)
+          )
+        )
+      val synthInsts = Seq(
+        nir.Inst.Label(entryL, Seq(arrParam, nParam)),
+        nir.Inst.Jump(nir.Next.Label(hdrL, Seq(nir.Val.Int(0)))),
+        nir.Inst.Label(hdrL, Seq(idxParam)),
+        nir.Inst.Let(
+          condId,
+          nir.Op.Comp(nir.Comp.Slt, nir.Type.Int, idxParam, nParam),
+          nir.Next.None
+        ),
+        nir.Inst.If(
+          nir.Val.Local(condId, nir.Type.Bool),
+          nir.Next.Label(bodyL, Nil),
+          nir.Next.Label(exitL, Seq(nir.Val.Zero(structTy)))
+        ),
+        nir.Inst.Label(bodyL, Nil),
+        nir.Inst.Let(
+          loadId,
+          nir.Op.Arrayload(nir.Rt.Object, arrParam, idxParam),
+          nir.Next.None
+        ),
+        nir.Inst.Let(
+          agg1Id,
+          nir.Op.Insert(
+            nir.Val.Zero(structTy),
+            nir.Val.Local(loadId, nir.Rt.Object),
+            Seq(0)
+          ),
+          nir.Next.None
+        ),
+        nir.Inst.Let(
+          agg2Id,
+          nir.Op.Insert(nir.Val.Local(agg1Id, structTy), idxParam, Seq(1)),
+          nir.Next.None
+        ),
+        nir.Inst.Let(
+          hitId,
+          nir.Op.Comp(
+            nir.Comp.Ine,
+            nir.Rt.Object,
+            nir.Val.Local(loadId, nir.Rt.Object),
+            nir.Val.Null
+          ),
+          nir.Next.None
+        ),
+        nir.Inst.If(
+          nir.Val.Local(hitId, nir.Type.Bool),
+          nir.Next.Label(exitL, Seq(nir.Val.Local(agg2Id, structTy))),
+          nir.Next.Label(latchL, Nil)
+        ),
+        nir.Inst.Label(latchL, Nil),
+        nir.Inst.Let(
+          nextIdxId,
+          nir.Op.Bin(nir.Bin.Iadd, nir.Type.Int, idxParam, nir.Val.Int(1)),
+          nir.Next.None
+        ),
+        nir.Inst.Jump(
+          nir.Next.Label(hdrL, Seq(nir.Val.Local(nextIdxId, nir.Type.Int)))
+        ),
+        nir.Inst.Label(exitL, Seq(exitAggParam)),
+        nir.Inst.Ret(exitAggParam)
+      )
+      val synthDefn = nir.Defn.Define(
+        nir.Attrs.None,
+        synthName,
+        nir.Type.Function(
+          Seq(arrParam.ty, nir.Type.Int),
+          structTy
+        ),
+        synthInsts
+      )
+      val lvRes = HelixLoopVersioning.rewrite(
+        synthDefn,
+        synthInsts,
+        f2,
+        hasYieldPoints = true,
+        hl
+      )
+      assertTrue(
+        "Synthetic counted loop with Op.Insert must be versioned into fast blocks",
+        lvRes.mustNotEvacFastBlocks.nonEmpty
+      )
+      val fastArrayLoadIds = lvRes.insts.collect {
+        case nir.Inst.Let(id, _: nir.Op.Arrayload, _) => id
+      }.toSet
+      assertTrue(
+        s"Arrayload escaping via Op.Insert -> exit must NOT be marked iteration-confined: ${lvRes.iterationConfinedFastRefLoads}",
+        lvRes.iterationConfinedFastRefLoads.intersect(fastArrayLoadIds).isEmpty
+      )
+    }
+
+    // (4) HelixBarrierVerifier.isImmortalValChain must accept > 8-hop Copy chains
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withBaseName("Main")
+        .withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(false))
+    ) { (config, optimized) =>
+      val proxies =
+        GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+      implicit val platform: PlatformInfo = PlatformInfo(config)
+      implicit val metadata: Metadata =
+        new Metadata(optimized, config, proxies)
+      implicit val logger: build.Logger = config.logger
+
+      val origGenerated = Generate(
+        build.ScalaNative.encodedMainClass(config),
+        optimized.defns ++ proxies
+      )
+      val loweredDefns =
+        Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+      val immOrig = findDefn(origGenerated, "storeImmortal")
+      val immLow = findDefn(loweredDefns, "storeImmortal")
+      var chainedStores = 0
+      val chainedInsts = immLow.insts.flatMap {
+        case st @ nir.Inst.Let(
+              stId,
+              nir.Op.Store(sTy, ptr, v, ord, acc, align),
+              unw
+            ) if acc == nir.MemoryAccess.Field =>
+          chainedStores += 1
+          val p = st.pos
+          val sc = st.scopeId
+          val copies = new scala.collection.mutable.ArrayBuffer[nir.Inst]()
+          var cur: nir.Val = v
+          for (step <- 0 until 12) {
+            val nextId = nir.Local(995000L + step)
+            copies += nir.Inst.Let(nextId, nir.Op.Copy(cur), nir.Next.None)(
+              p,
+              sc
+            )
+            cur = nir.Val.Local(nextId, v.ty)
+          }
+          copies += nir.Inst.Let(
+            stId,
+            nir.Op.Store(sTy, ptr, cur, ord, acc, align),
+            unw
+          )(p, sc)
+          copies.toSeq
+        case other => Seq(other)
+      }
+      assertEquals(
+        "Expected exactly one field store in storeImmortal",
+        1,
+        chainedStores
+      )
+      HelixBarrierVerifier.verify(immLow, immOrig.insts, chainedInsts)
+    }
+  }
 }

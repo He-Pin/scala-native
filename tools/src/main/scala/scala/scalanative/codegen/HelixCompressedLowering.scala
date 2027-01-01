@@ -429,13 +429,14 @@ private[scalanative] final class HelixCompressedLowering(
         )
     val addr = conv(nir.Conv.Ptrtoint, sizeTy, rawPtr, unwind)
 
+    val isConstNonHeap = isHelixConstantNonHeap(origVal)
     val staticOnly =
       !analysis.hasCustomOffHeapObjects && (
         (isHelixReferenceType(slotTy) && analysis.isOffHeapOnlyType(slotTy)(meta)) ||
         (isHelixReferenceType(origVal.ty) && analysis.isOffHeapOnlyType(origVal.ty)(meta))
       )
     val heapOnly =
-      !staticOnly && (
+      !staticOnly && !isConstNonHeap && (
         knownHeapOnly ||
         analysis.isGuaranteedHeapOnlyType(slotTy) ||
         analysis.isGuaranteedHeapOnlyType(origVal.ty)
