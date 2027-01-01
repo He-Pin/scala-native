@@ -1241,6 +1241,12 @@ typedef struct HelixHeap {
     // `HELIX_WORKER_ID_FALLBACK` (consumed by `[HELIX_DIAG_YC]` without
     // breaking `sum(youngWorkerCardsScanned[]) == lastYoungCardTotalScanned`).
     atomic_size_t lastYoungCycleCardsScanned;
+    // Last completed Young GC copied bytes, bailout cooldown, and telemetry
+    // counters governing the work-bounded single-STW micro-Young fast path.
+    atomic_uint_fast64_t lastYoungCopiedBytes;
+    _Atomic(uint32_t) youngMicroStwCooldown;
+    atomic_uint_fast64_t youngMicroStwCompletedCount;
+    atomic_uint_fast64_t youngMicroStwBailoutCount;
     // Full-phase zero-contention worker skew oracle: cache-line-padded slots
     // written once per worker at phase exit (synchronized via `workerLock`
     // rendezvous) and summarized per `HelixWorkerTask`.
@@ -3032,6 +3038,9 @@ uint32_t HelixHeap_IdlePrezeroWarmStep(HelixHeap *heap,
 uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap);
 void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap);
 void HelixHeap_NotifyGcProgress(HelixHeap *heap);
+void HelixHeap_RunYoungEvacTaskEx(HelixHeap *heap, size_t snapshotCards,
+                                  uint32_t csetCount, uint32_t pinnedYoungCount,
+                                  bool resumeCursors, size_t preScannedCards);
 void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
                                 uint32_t csetCount, uint32_t pinnedYoungCount);
 void HelixHeap_RunYoungWeakProcTask(HelixHeap *heap);

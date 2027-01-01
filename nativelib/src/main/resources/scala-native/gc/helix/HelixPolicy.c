@@ -236,14 +236,22 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
     }
 
     if (hasGrowthHeadroom) {
-        double rawTarget = (double)availR64 * in->maxYoungRatio;
+        double effGrowthRatio = in->maxYoungRatio;
+        bool ultraEphemeral =
+            (in->maxYoungRatioExplicit == 0U && in->youngGcCount >= 4ULL &&
+             in->youngSurvivalPermille < 25U &&
+             in->youngSurvivalPeakPermille < 50U);
+        if (ultraEphemeral && effGrowthRatio >= 0.50 && effGrowthRatio < 0.60) {
+            effGrowthRatio = 0.60;
+        }
+        double rawTarget = (double)availR64 * effGrowthRatio;
         uint32_t targetYoungR =
             !(rawTarget > 0.0)
                 ? 0U
                 : (rawTarget >= (double)UINT32_MAX ? UINT32_MAX
                                                    : (uint32_t)rawTarget);
         if ((uint64_t)in->committed < (uint64_t)in->minRegions * 4ULL) {
-            double rawWarm = (double)in->committed * in->maxYoungRatio;
+            double rawWarm = (double)in->committed * effGrowthRatio;
             uint32_t warmTarget =
                 !(rawWarm > 0.0)
                     ? 0U
@@ -259,10 +267,35 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
         if (targetYoungR < 8U) {
             targetYoungR = 8U;
         }
-        if (in->climberOffsetPermille != 0 && in->maxYoungRatioExplicit == 0U) {
+        int32_t effClimberOff = in->climberOffsetPermille;
+        if (ultraEphemeral && effClimberOff < 0) {
+            effClimberOff = 0;
+        }
+        if (effClimberOff != 0 && in->maxYoungRatioExplicit == 0U) {
             uint32_t climbMax = nurseryCapR >= 8U ? nurseryCapR : 8U;
             targetYoungR = HelixPolicy_ApplyClimberYoungTarget(
-                targetYoungR, 8U, climbMax, in->climberOffsetPermille);
+                targetYoungR, 8U, climbMax, effClimberOff);
+        }
+        // Keep `targetYoungR` <= 62% of committed non-Old space (with >=
+        // max(reserveLimit, 32) free regions remaining at trigger), while never
+        // tightening below the baseline 50% growth target on small heaps.
+        if (ultraEphemeral) {
+            uint64_t baseHalf64 = availR64 >> 1;
+            uint64_t pctCap64 = (availR64 * 62ULL) / 100ULL;
+            uint64_t runwayFloor64 =
+                reserveLimit > 32ULL ? reserveLimit : 32ULL;
+            uint64_t safeTarget64 =
+                availR64 > runwayFloor64 ? (availR64 - runwayFloor64) : 8ULL;
+            if (safeTarget64 < baseHalf64) {
+                safeTarget64 = baseHalf64;
+            }
+            if (pctCap64 < safeTarget64) {
+                safeTarget64 = pctCap64;
+            }
+            if (safeTarget64 < (uint64_t)targetYoungR) {
+                targetYoungR =
+                    safeTarget64 > 8ULL ? (uint32_t)safeTarget64 : 8U;
+            }
         }
         return evacuableYoungR >= targetYoungR;
     }

@@ -67,11 +67,23 @@ void HelixBarrier_FlushAllMutatorOldLvb(HelixHeap *heap);
 // On x86-64 `..._load_barrier` and `..._load_barrier_wide` are written in
 // assembly and keep the registers as well, see `HELIX_LVB_KEEPS_REGISTERS`.
 
-HELIX_LOAD_BARRIER NOINLINE void *scalanative_GC_helix_load_barrier(void *ref,
-                                                                    void *slot);
+// On non-x86-64 targets (`!HELIX_LVB_KEEPS_REGISTERS`), the C fast path of
+// `..._load_barrier` / `..._load_barrier_wide` reads only process-global
+// `scalanative_GC_helix_state` (zero TLS; all `currentMutatorThread` accesses
+// live strictly inside `NOINLINE helixLoadBarrierEvacSlow`), so omitting
+// `NOINLINE` allows Thin/Full LTO to inline the 6-instruction cset filter into
+// cold barrier tails while preserving virtual-thread/continuation TLS safety.
+#ifdef HELIX_LVB_KEEPS_REGISTERS
+#define HELIX_LOAD_BARRIER_INLINE NOINLINE
+#else
+#define HELIX_LOAD_BARRIER_INLINE
+#endif
+
+HELIX_LOAD_BARRIER HELIX_LOAD_BARRIER_INLINE void *
+scalanative_GC_helix_load_barrier(void *ref, void *slot);
 HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier_fast(void *ref, void *slot);
-HELIX_LOAD_BARRIER NOINLINE void *
+HELIX_LOAD_BARRIER HELIX_LOAD_BARRIER_INLINE void *
 scalanative_GC_helix_load_barrier_wide(void *ref, void *slot);
 HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier_wide_fast(void *ref, void *slot);

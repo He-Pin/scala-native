@@ -432,11 +432,15 @@ HELIX_DEFINE_LOAD_BARRIER(scalanative_GC_helix_load_barrier_wide, 1)
 
 #else // !HELIX_LVB_KEEPS_REGISTERS
 
-HELIX_LOAD_BARRIER NOINLINE void *
+HELIX_LOAD_BARRIER HELIX_LOAD_BARRIER_INLINE void *
 scalanative_GC_helix_load_barrier(void *ref, void *slot) {
     const HelixBarrierState *st = helixBarrierStatePtr();
     uintptr_t off = (uintptr_t)ref - st->heapBase;
-    if (LIKELY(off >= st->heapSize)) {
+    // Lowering already elides LVBs for NULL, static constants, and off-heap
+    // types, so callers reaching this slow path almost always hold a live heap
+    // reference. Mark out-of-heap UNLIKELY so non-CSet heap references fall
+    // straight through to `ret` with zero taken branches.
+    if (UNLIKELY(off >= st->heapSize)) {
         return ref;
     }
     size_t regionIdx = off >> st->regionShift;
@@ -450,11 +454,11 @@ scalanative_GC_helix_load_barrier(void *ref, void *slot) {
     return helixLoadBarrierEvacSlow(ref, slot, cset, false);
 }
 
-HELIX_LOAD_BARRIER NOINLINE void *
+HELIX_LOAD_BARRIER HELIX_LOAD_BARRIER_INLINE void *
 scalanative_GC_helix_load_barrier_wide(void *ref, void *slot) {
     const HelixBarrierState *st = helixBarrierStatePtr();
     uintptr_t off = (uintptr_t)ref - st->heapBase;
-    if (LIKELY(off >= st->heapSize)) {
+    if (UNLIKELY(off >= st->heapSize)) {
         return ref;
     }
     size_t regionIdx = off >> st->regionShift;
