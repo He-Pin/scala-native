@@ -86,6 +86,15 @@ private[scalanative] object HelixBarrierVerifier {
   private val RegisterRawPtrOwnerExternName =
     "scalanative_GC_helix_register_raw_ptr_owner"
 
+  // Method-entry prologue safepoints emitted before any constructor body
+  // instructions: while `this` is still completely untouched (`ctorThisState == 2`),
+  // all reference fields of `this` remain null across these calls.
+  private val PrologueSafepointExterns: Set[String] = Set(
+    "scalanative_GC_helix_yield_slow",
+    "scalanative_GC_yield",
+    "scalanative_StackOverflowGuards_check"
+  )
+
   private val SafepointFreeHelixExterns: Set[String] =
     LoadBarrierExterns ++
       SatbBarrierExterns ++
@@ -1596,9 +1605,35 @@ private[scalanative] object HelixBarrierVerifier {
       }
     }
 
+    val ctorFreshThisCidOpt: Option[Long] = defnName match {
+      case nir.Global.Member(ClassRef(cls), sig)
+          if sig.isCtor && !cls.isModule &&
+            cls.parent.exists(_.name == nir.Rt.Object.name) =>
+        loweredCfg.entry.params.headOption.map(p => canonId(p.id.id))
+      case _ => None
+    }
+
+    def isCtorThisOrDerived(v: nir.Val): Boolean =
+      ctorFreshThisCidOpt.exists { thisCid =>
+        canonValId(v).contains(thisCid) ||
+        baseObjIdOfSlot(v).contains(thisCid) ||
+        (meta.usesCompressedRefs && v.ty == nir.Type.Int &&
+        canonValId(v).flatMap(encodedOrigSources.get).exists(_.exists(s => canonValId(s).contains(thisCid))))
+      }
+
+    def isCtorFreshThisFieldSlot(slotPtr: nir.Val, access: nir.MemoryAccess): Boolean =
+      access == nir.MemoryAccess.Field &&
+        ctorFreshThisCidOpt.exists { thisCid =>
+          canonValId(slotPtr).flatMap(elemBaseAndField.get).exists {
+            case (baseVal, Some(_), false) => canonValId(baseVal).contains(thisCid)
+            case _                         => false
+          }
+        }
+
     final case class BlockFlowState(
         freshSatbFree: Set[Long],
         freshYoung: Set[Long],
+        ctorThisState: Int, // 2=Untouched (all ref fields null), 1=WrittenNoSafepoint, 0=Dead
         satbGuarded: Set[(Long, Seq[Long])],
         mustNotMarking: Boolean,
         registeredBoxedPtrs: Set[Long],
@@ -1620,6 +1655,7 @@ private[scalanative] object HelixBarrierVerifier {
     val emptyFlowState = BlockFlowState(
       freshSatbFree = Set.empty,
       freshYoung = Set.empty,
+      ctorThisState = 0,
       satbGuarded = Set.empty,
       mustNotMarking = false,
       registeredBoxedPtrs = Set.empty,
@@ -1637,6 +1673,10 @@ private[scalanative] object HelixBarrierVerifier {
       mustNotEvac = false,
       pendingCards = Map.empty
     )
+
+    val entryFlowState =
+      if (ctorFreshThisCidOpt.isDefined) emptyFlowState.copy(ctorThisState = 2)
+      else emptyFlowState
 
     val inFlowMap = mutable.Map.empty[Block, BlockFlowState]
     val outFlowMap = mutable.Map.empty[Block, BlockFlowState]
@@ -1692,7 +1732,8 @@ private[scalanative] object HelixBarrierVerifier {
     }
 
     def computeBlockInFlow(blk: Block): BlockFlowState = {
-      if (blk.isEntry || blk.inEdges.isEmpty) return emptyFlowState
+      if (blk.isEntry) return entryFlowState
+      if (blk.inEdges.isEmpty) return emptyFlowState
 
       var hasUnwindPred = false
       val visitedNonUnwind = mutable.ArrayBuffer.empty[(Block, BlockFlowState)]
@@ -1743,6 +1784,7 @@ private[scalanative] object HelixBarrierVerifier {
         val (p0, s0) = visitedNonUnwind.head
         var fSatb = s0.freshSatbFree
         var fYoung = s0.freshYoung
+        var cThisState = s0.ctorThisState
         var lEvacLoads = s0.liveEvacLoads
         var lEvacConds = s0.liveEvacConds
         var lMarkLoads = s0.liveMarkingLoads
@@ -1768,6 +1810,7 @@ private[scalanative] object HelixBarrierVerifier {
           val (pi, si) = visitedNonUnwind(i)
           fSatb = fSatb.intersect(si.freshSatbFree)
           fYoung = fYoung.intersect(si.freshYoung)
+          if (si.ctorThisState < cThisState) cThisState = si.ctorThisState
           lEvacLoads = lEvacLoads.intersect(si.liveEvacLoads)
           lEvacConds = lEvacConds.filter { case (k, v) => si.liveEvacConds.get(k).contains(v) }
           lMarkLoads = lMarkLoads.intersect(si.liveMarkingLoads)
@@ -1871,6 +1914,7 @@ private[scalanative] object HelixBarrierVerifier {
         BlockFlowState(
           freshSatbFree = fSatb,
           freshYoung = fYoung,
+          ctorThisState = cThisState,
           satbGuarded = fSatbGuarded,
           mustNotMarking = allNotMarking,
           registeredBoxedPtrs = mergedRegBoxes,
@@ -1894,6 +1938,7 @@ private[scalanative] object HelixBarrierVerifier {
     def runBlockTransfer(blk: Block, inSt: BlockFlowState): BlockFlowState = {
       val curFreshSatb = mutable.Set.empty[Long] ++= inSt.freshSatbFree
       val curFreshYoung = mutable.Set.empty[Long] ++= inSt.freshYoung
+      var curCtorThisState = inSt.ctorThisState
       val curSatbGuarded = mutable.Set.empty[(Long, Seq[Long])] ++= inSt.satbGuarded
       var curMustNotMarking = inSt.mustNotMarking
       val curRegBoxes = mutable.Set.empty[Long] ++= inSt.registeredBoxedPtrs
@@ -1911,9 +1956,12 @@ private[scalanative] object HelixBarrierVerifier {
       var curMustNotEvac = inSt.mustNotEvac
       val curPendingCards = mutable.Map.empty[(Long, Seq[Long]), Boolean] ++= inSt.pendingCards
 
-      def clearAtSafepoint(): Unit = {
+      def clearAtSafepoint(preserveUntouchedCtorThis: Boolean = false): Unit = {
         curFreshSatb.clear()
         curFreshYoung.clear()
+        if (!(preserveUntouchedCtorThis && curCtorThisState == 2)) {
+          curCtorThisState = 0
+        }
         curSatbGuarded.clear()
         curMustNotMarking = false
         curLiveEvacLoads.clear()
@@ -2024,6 +2072,9 @@ private[scalanative] object HelixBarrierVerifier {
                 curSatbGuarded += slotIdentityKey(args.head)
               } else if (extOpt.contains(RegisterRawPtrOwnerExternName) && args.nonEmpty) {
                 canonValId(args.head).foreach(curRegBoxes += _)
+                if (curCtorThisState > 0 && args.exists(isCtorThisOrDerived)) {
+                  curCtorThisState = 0
+                }
               } else if (extOpt.exists(RawAtomicStoreOrExchangeExterns.contains) && args.size >= 2) {
                 val slotPtr = args(0)
                 val storeVal = args(1)
@@ -2040,6 +2091,12 @@ private[scalanative] object HelixBarrierVerifier {
                     curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
                   }
                 }
+                if (curCtorThisState > 0) {
+                  if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
+                  else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                    curCtorThisState = 1
+                  }
+                }
               } else {
                 val (allocSatb, allocYoung) = loweredAllocFreshness(callee, args)
                 if (allocSatb) {
@@ -2047,12 +2104,32 @@ private[scalanative] object HelixBarrierVerifier {
                   curFreshSatb += cid
                   if (allocYoung) curFreshYoung += cid
                 } else if (!isLoweredCallSafepointFree(callee)) {
-                  clearAtSafepoint()
+                  val isPrologueSp =
+                    extOpt.exists(PrologueSafepointExterns.contains) &&
+                      !args.exists(isCtorThisOrDerived)
+                  clearAtSafepoint(preserveUntouchedCtorThis = isPrologueSp)
+                } else if (curCtorThisState > 0) {
+                  val escapesThis =
+                    if (extOpt.exists(PinRefRegExterns.contains)) false
+                    else if (extOpt.exists(LoadBarrierExterns.contains))
+                      args.headOption.exists(isCtorThisOrDerived)
+                    else args.exists(isCtorThisOrDerived)
+                  if (escapesThis) curCtorThisState = 0
                 }
               }
 
             case _: nir.Op.Call =>
               clearAtSafepoint()
+
+            case nir.Op.Conv(nir.Conv.Ptrtoint, _, v) =>
+              if (curCtorThisState > 0 && canonValId(v) == ctorFreshThisCidOpt) {
+                curCtorThisState = 0
+              }
+
+            case nir.Op.Insert(_, v, _) =>
+              if (curCtorThisState > 0 && isCtorThisOrDerived(v)) {
+                curCtorThisState = 0
+              }
 
             case nir.Op.Store(storeTy, slotPtr, storeVal, memOrder, access, _) =>
               helixTlabBumpStartId(slotPtr, storeVal) match {
@@ -2087,6 +2164,12 @@ private[scalanative] object HelixBarrierVerifier {
                         }
                     }
                   }
+                  if (curCtorThisState > 0) {
+                    if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
+                    else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                      curCtorThisState = 1
+                    }
+                  }
               }
 
             case nir.Op.AtomicStore(storeTy, slotPtr, storeVal, _) =>
@@ -2106,6 +2189,12 @@ private[scalanative] object HelixBarrierVerifier {
                       !isNonHeapOrImmortalStoredVal(storeTy, storeVal, isPtrtointStore)) {
                     curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
                   }
+                }
+              }
+              if (curCtorThisState > 0) {
+                if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
+                else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                  curCtorThisState = 1
                 }
               }
 
@@ -2128,6 +2217,12 @@ private[scalanative] object HelixBarrierVerifier {
                   }
                 }
               }
+              if (curCtorThisState > 0) {
+                if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
+                else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                  curCtorThisState = 1
+                }
+              }
 
             case nir.Op.CmpXchg(casTy, slotPtr, _, desired, _, _, _) =>
               if (!isStackVal(slotPtr) && !isModuleSlotVal(slotPtr)) {
@@ -2144,6 +2239,12 @@ private[scalanative] object HelixBarrierVerifier {
                   }
                 }
               }
+              if (curCtorThisState > 0) {
+                if (isCtorThisOrDerived(desired)) curCtorThisState = 0
+                else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                  curCtorThisState = 1
+                }
+              }
 
             case _ => ()
           }
@@ -2153,6 +2254,7 @@ private[scalanative] object HelixBarrierVerifier {
       BlockFlowState(
         freshSatbFree = curFreshSatb.toSet,
         freshYoung = curFreshYoung.toSet,
+        ctorThisState = curCtorThisState,
         satbGuarded = curSatbGuarded.toSet,
         mustNotMarking = curMustNotMarking,
         registeredBoxedPtrs = curRegBoxes.toSet,
@@ -3408,6 +3510,7 @@ private[scalanative] object HelixBarrierVerifier {
       val inSt = inFlowMap.getOrElse(blk, emptyFlowState)
       val curFreshSatb = mutable.Set.empty[Long] ++= inSt.freshSatbFree
       val curFreshYoung = mutable.Set.empty[Long] ++= inSt.freshYoung
+      var curCtorThisState = inSt.ctorThisState
       val curSatbGuarded = mutable.Set.empty[(Long, Seq[Long])] ++= inSt.satbGuarded
       var curMustNotMarking = inSt.mustNotMarking
       var curMustNotEvac = inSt.mustNotEvac
@@ -3502,6 +3605,9 @@ private[scalanative] object HelixBarrierVerifier {
                 curSatbGuarded += slotIdentityKey(args.head)
               } else if (extOpt.contains(RegisterRawPtrOwnerExternName) && args.nonEmpty) {
                 canonValId(args.head).foreach(curRegBoxes += _)
+                if (curCtorThisState > 0 && args.exists(isCtorThisOrDerived)) {
+                  curCtorThisState = 0
+                }
               } else if (extOpt.exists(RawAtomicStoreOrExchangeExterns.contains) && args.size >= 2) {
                 if (unwind != nir.Next.None) {
                   checkNoPendingCardsBefore(s"unwinding atomic call ${callee.show}")
@@ -3529,6 +3635,12 @@ private[scalanative] object HelixBarrierVerifier {
                     curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
                   }
                 }
+                if (curCtorThisState > 0) {
+                  if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
+                  else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                    curCtorThisState = 1
+                  }
+                }
               } else {
                 if (!extOpt.exists(SafepointFreeHelixExterns.contains)) {
                   val pIt = callTy.args.iterator
@@ -3547,6 +3659,7 @@ private[scalanative] object HelixBarrierVerifier {
                   checkNoPendingCardsBefore(s"allocation call ${callee.show}")
                   curFreshSatb.clear()
                   curFreshYoung.clear()
+                  curCtorThisState = 0
                   curSatbGuarded.clear()
                   curLiveCardTableLoads.clear()
                   curMustNotMarking = false
@@ -3557,10 +3670,23 @@ private[scalanative] object HelixBarrierVerifier {
                   checkNoPendingCardsBefore(s"safepoint-capable call ${callee.show}")
                   curFreshSatb.clear()
                   curFreshYoung.clear()
+                  val isPrologueSp =
+                    extOpt.exists(PrologueSafepointExterns.contains) &&
+                      !args.exists(isCtorThisOrDerived)
+                  if (!(isPrologueSp && curCtorThisState == 2)) {
+                    curCtorThisState = 0
+                  }
                   curSatbGuarded.clear()
                   curLiveCardTableLoads.clear()
                   curMustNotMarking = false
                   curMustNotEvac = false
+                } else if (curCtorThisState > 0) {
+                  val escapesThis =
+                    if (extOpt.exists(PinRefRegExterns.contains)) false
+                    else if (extOpt.exists(LoadBarrierExterns.contains))
+                      args.headOption.exists(isCtorThisOrDerived)
+                    else args.exists(isCtorThisOrDerived)
+                  if (escapesThis) curCtorThisState = 0
                 }
               }
 
@@ -3575,6 +3701,7 @@ private[scalanative] object HelixBarrierVerifier {
               checkNoPendingCardsBefore("indirect call")
               curFreshSatb.clear()
               curFreshYoung.clear()
+              curCtorThisState = 0
               curSatbGuarded.clear()
               curLiveCardTableLoads.clear()
               curMustNotMarking = false
@@ -3589,11 +3716,21 @@ private[scalanative] object HelixBarrierVerifier {
                 case _ => ()
               }
 
-            case nir.Op.Insert(_, v, _) if isBoxedPtrVal(v) =>
-              checkBoxedPtrRegistered(v, s"aggregate insert %${id.id}")
+            case nir.Op.Insert(_, v, _) =>
+              if (isBoxedPtrVal(v)) {
+                checkBoxedPtrRegistered(v, s"aggregate insert %${id.id}")
+              }
+              if (curCtorThisState > 0 && isCtorThisOrDerived(v)) {
+                curCtorThisState = 0
+              }
 
-            case nir.Op.Conv(nir.Conv.Ptrtoint, toty, v) if isBoxedPtrVal(v) && !isBoxedPtrType(toty) =>
-              checkBoxedPtrRegistered(v, s"Ptrtoint conversion %${id.id}")
+            case nir.Op.Conv(nir.Conv.Ptrtoint, toty, v) =>
+              if (isBoxedPtrVal(v) && !isBoxedPtrType(toty)) {
+                checkBoxedPtrRegistered(v, s"Ptrtoint conversion %${id.id}")
+              }
+              if (curCtorThisState > 0 && canonValId(v) == ctorFreshThisCidOpt) {
+                curCtorThisState = 0
+              }
 
             case nir.Op.Store(storeTy, slotPtr, storeVal, memOrder, access, _) =>
               helixTlabBumpStartId(slotPtr, storeVal) match {
@@ -3668,11 +3805,13 @@ private[scalanative] object HelixBarrierVerifier {
                           val sKey = slotIdentityKey(slotPtr)
                           val baseOpt = baseObjIdOfSlot(slotPtr)
                           val isFreshSatb = baseOpt.exists(curFreshSatb.contains)
+                          val isCtorFreshThis =
+                            curCtorThisState > 0 && isCtorFreshThisFieldSlot(slotPtr, access)
                           val isFreshYoung = baseOpt.exists(curFreshYoung.contains)
                           val wasEverFreshSatb = baseOpt.exists(everFreshSatbAllocated.contains)
                           val wasEverFreshYoung = baseOpt.exists(everFreshYoungAllocated.contains)
 
-                          if (!isFreshSatb && !curMustNotMarking) {
+                          if (!isFreshSatb && !isCtorFreshThis && !curMustNotMarking) {
                             if (!curSatbGuarded.remove(sKey)) {
                               fail(
                                 defnName,
@@ -3690,6 +3829,12 @@ private[scalanative] object HelixBarrierVerifier {
                             curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
                           }
                         }
+                    }
+                  }
+                  if (curCtorThisState > 0) {
+                    if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
+                    else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                      curCtorThisState = 1
                     }
                   }
               }
@@ -3734,6 +3879,12 @@ private[scalanative] object HelixBarrierVerifier {
                   }
                 }
               }
+              if (curCtorThisState > 0) {
+                if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
+                else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                  curCtorThisState = 1
+                }
+              }
 
             case nir.Op.AtomicUpdate(_, storeTy, slotPtr, storeVal, _) =>
               if (!isStackVal(slotPtr) && isBoxedPtrVal(storeVal)) {
@@ -3765,6 +3916,12 @@ private[scalanative] object HelixBarrierVerifier {
                       !isNonHeapOrImmortalStoredVal(storeTy, storeVal, isPtrtointStore)) {
                     curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
                   }
+                }
+              }
+              if (curCtorThisState > 0) {
+                if (isCtorThisOrDerived(storeVal)) curCtorThisState = 0
+                else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                  curCtorThisState = 1
                 }
               }
 
@@ -3811,6 +3968,12 @@ private[scalanative] object HelixBarrierVerifier {
                       !isNonHeapOrImmortalStoredVal(casTy, desired, isPtrtointStore)) {
                     curPendingCards(sKey) = curPendingCards.getOrElse(sKey, false) || wasEverFreshYoung
                   }
+                }
+              }
+              if (curCtorThisState > 0) {
+                if (isCtorThisOrDerived(desired)) curCtorThisState = 0
+                else if (curCtorThisState == 2 && baseObjIdOfSlot(slotPtr) == ctorFreshThisCidOpt) {
+                  curCtorThisState = 1
                 }
               }
 

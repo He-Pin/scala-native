@@ -459,13 +459,54 @@ private[codegen] abstract class AbstractCodeGen(
       null
     )
 
+  private def isOneShotInitDefn(name: nir.Global): Boolean = name match {
+    case nir.Global.Member(owner, sig) =>
+      if (sig.isClinit || AllocationFastPath.isLazyInitSig(sig)) true
+      else if (sig.isCtor) {
+        meta.analysis.infos.get(owner) match {
+          case Some(cls: linker.Class) => cls.isModule
+          case _                       => false
+        }
+      } else false
+    case _ => false
+  }
+
+  private def hasBackwardBranch(insts: Seq[nir.Inst]): Boolean = {
+    val seen = mutable.LongMap.empty[Unit]
+    val it = insts.iterator
+    while (it.hasNext) {
+      it.next() match {
+        case nir.Inst.Label(id, _) =>
+          seen(id.id) = ()
+        case nir.Inst.Jump(nir.Next.Label(dst, _)) =>
+          if (seen.contains(dst.id)) return true
+        case nir.Inst.If(_, nir.Next.Label(t, _), nir.Next.Label(e, _)) =>
+          if (seen.contains(t.id) || seen.contains(e.id)) return true
+        case nir.Inst.Switch(_, nir.Next.Label(d, _), cases) =>
+          if (seen.contains(d.id)) return true
+          val cit = cases.iterator
+          while (cit.hasNext) {
+            cit.next() match {
+              case nir.Next.Case(_, nir.Next.Label(c, _))
+                  if seen.contains(c.id) =>
+                return true
+              case _ => ()
+            }
+          }
+        case _ => ()
+      }
+    }
+    false
+  }
+
   private def functionAttrs(
       mn: String,
       attrs: nir.Attrs,
       retty: nir.Type,
       isDecl: Boolean,
       noAddressSanitize: Boolean = false,
-      name: nir.Global = nir.Global.None
+      name: nir.Global = nir.Global.None,
+      optimizeForSize: Boolean = false
   ): ir.AttributeListId = {
     val fn = mutable.ArrayBuffer.empty[ir.Attribute]
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
@@ -475,8 +516,11 @@ private[codegen] abstract class AbstractCodeGen(
       platform.useHelixGCBarriers && HelixColdOutliner.isColdOutlinedName(name)
     if ((isDecl && helix.isColdSlowPathSymbol(
           mn
-        )) || isColdModuleLoad || isColdOutlined) {
+        )) || isColdModuleLoad || isColdOutlined || optimizeForSize) {
       add(ir.AttributeKind.Cold)
+    }
+    if (optimizeForSize && attrs.opt != nir.Attr.NoOpt) {
+      add(ir.AttributeKind.OptimizeForSize)
     }
     if (isDecl && helix.isPureReadNoneSymbol(mn)) {
       if (!meta.config.emitTextualIR) {
@@ -1288,7 +1332,12 @@ private[codegen] abstract class AbstractCodeGen(
             name == nir.Rt.LinkedClassesFind ||
               AbstractCodeGen.readsStaticListSection(insts) ||
               (meta.sanitizesRelocatedFrames && StackMemoryEscapes(insts)),
-          name = name
+          name = name,
+          optimizeForSize = !isDecl && !isAvailableExternally &&
+            platform.useHelixGCBarriers && config.optimize &&
+            attrs.opt != nir.Attr.NoOpt &&
+            (HelixColdOutliner.isColdOutlinedName(name) ||
+            (isOneShotInitDefn(name) && !hasBackwardBranch(insts)))
         ),
         // Only with landing pads, or the unwinder calls it in every frame;
         // under ThreadSanitizer on Unix, LLVM's TSan pass rewrites calls in

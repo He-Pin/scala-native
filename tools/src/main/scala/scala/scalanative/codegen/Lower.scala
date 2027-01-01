@@ -379,7 +379,13 @@ private[scalanative] object Lower {
       val activeGraph =
         if (loopVersioning.rewrote) Graph(insts)
         else currentDefnGraph.get
-      ScopedVar.scoped(currentDefnGraph := activeGraph) {
+      val activeColdBlocks =
+        if (loopVersioning.rewrote) new AllocationFastPath.ColdBlocks(defn, activeGraph)
+        else coldBlocks.get
+      ScopedVar.scoped(
+        currentDefnGraph := activeGraph,
+        coldBlocks := activeColdBlocks
+      ) {
         if (platform.useHelixGCBarriers) {
           helixLowering.resetMethodState()
           helixLowering.configureLoopVersioning(loopVersioning)
@@ -522,7 +528,7 @@ private[scalanative] object Lower {
 
         val nir.Inst.Label(firstLabel, _) = insts.head: @unchecked
         currentBlock = currentDefnGraph.get.block(firstLabel)
-        helixLowering.markCurrentBlockReachable(true)
+        helixLowering.onBlockEnter(currentBlock)
         val labelPositions = nir.LocalMap.empty[Int]
         locally {
           var position = 0

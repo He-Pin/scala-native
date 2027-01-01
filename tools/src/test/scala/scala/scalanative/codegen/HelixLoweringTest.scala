@@ -6196,11 +6196,11 @@ class HelixLoweringTest extends CodeGenSpec {
                       _,
                       nir.Op.Call(
                         _,
-                        nir.Val.Global(nir.Global.Member(_, sig), _),
+                        nir.Val.Global(nir.Global.Member(owner, sig), _),
                         _
                       ),
                       _
-                    ) =>
+                    ) if owner == nir.Global.Top("Main$") =>
                   sig.unmangled match {
                     case nir.Sig.Method("keep", _, _) => true
                     case _                            => false
@@ -12348,6 +12348,367 @@ class HelixLoweringTest extends CodeGenSpec {
         chainedStores
       )
       HelixBarrierVerifier.verify(immLow, immOrig.insts, chainedInsts)
+    }
+  }
+
+  @Test def helixCompactStringLoopVersioningModuleHoistCachedEvacAndColdBarriers()
+      : Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """import scala.scalanative.runtime.Intrinsics
+          |
+          |final class Box(var v: AnyRef)
+          |final class Chain(var a: Box, var b: Box, var c: Box)
+          |
+          |final class WideRecord @noinline() (
+          |    val f0: AnyRef,
+          |    val f1: AnyRef,
+          |    val f2: AnyRef,
+          |    val f3: AnyRef,
+          |    val f4: AnyRef,
+          |    val f5: AnyRef,
+          |    val f6: AnyRef,
+          |    val f7: AnyRef
+          |)
+          |
+          |final class PostSafepointCtor @noinline() (val a: AnyRef, bIn: AnyRef) {
+          |  var b: AnyRef = null
+          |  Main.barrierHook()
+          |  b = bIn
+          |}
+          |
+          |object Sentinel {
+          |  val tag: Int = System.nanoTime().toInt | 1
+          |}
+          |
+          |final class Node(val head: AnyRef, val next: AnyRef)
+          |
+          |object InitHolder {
+          |  val arr: Array[AnyRef] = Array[AnyRef](new Box("a"), new Box("b"), new Box("c"))
+          |}
+          |
+          |object Main {
+          |  @noinline def hasAsciiUpper(s: String): Boolean = {
+          |    var i = 0
+          |    var found = false
+          |    while (i < s.length) {
+          |      val ch = s.charAt(i)
+          |      if (ch > 0x7f) return false
+          |      if (ch >= 'A' && ch <= 'Z') found = true
+          |      i += 1
+          |    }
+          |    found
+          |  }
+          |
+          |  @noinline def lowerAsciiMultiExit(key: String): String = {
+          |    var i = 0
+          |    var upper = false
+          |    while (i < key.length) {
+          |      val c = key.charAt(i)
+          |      if (c >= 0x80) return key.toLowerCase
+          |      if (c >= 'A' && c <= 'Z') upper = true
+          |      i += 1
+          |    }
+          |    if (!upper) key else key.toLowerCase
+          |  }
+          |
+          |  @noinline def countNodes(start: AnyRef): Int = {
+          |    var cur = start
+          |    var n = 0
+          |    while (cur ne Sentinel) {
+          |      n += 1
+          |      cur = cur.asInstanceOf[Node].next
+          |    }
+          |    n
+          |  }
+          |
+          |  @noinline def matchChain(ch: Chain, target: AnyRef): Int = {
+          |    val a = ch.a
+          |    if (a != null && (a.v eq target)) return 1
+          |    val b = ch.b
+          |    if (b != null && (b.v eq target)) return 2
+          |    val c = ch.c
+          |    if (c != null && (c.v eq target)) return 3
+          |    0
+          |  }
+          |
+          |  @noinline def failWithBox(b: Box): Nothing = {
+          |    val v = b.v
+          |    throw new IllegalArgumentException(if (v eq null) "null" else v.toString)
+          |  }
+          |
+          |  var sink: Int = 0
+          |  @noinline def barrierHook(): Unit = { sink += 1 }
+          |  @noinline def makeWideRecord(a: AnyRef, b: AnyRef): WideRecord =
+          |    new WideRecord(a, b, a, b, a, b, a, b)
+          |  @noinline def makeWideRecord2(a: AnyRef, b: AnyRef): WideRecord =
+          |    new WideRecord(b, a, b, a, b, a, b, a)
+          |  @noinline def makePostSafepointCtor(a: AnyRef, b: AnyRef): PostSafepointCtor =
+          |    new PostSafepointCtor(a, b)
+          |  @noinline def makePostSafepointCtor2(a: AnyRef, b: AnyRef): PostSafepointCtor =
+          |    new PostSafepointCtor(b, a)
+          |
+          |  def main(args: Array[String]): Unit = {
+          |    val s = if (args.length > 0) args(0) else "Content-Type"
+          |    val b1 = new Box(args)
+          |    val b2 = new Box(new Object)
+          |    val b3 = new Box(s)
+          |    if (args.length > 1) b1.v = b2
+          |    val n2 = new Node(b2, Sentinel)
+          |    val n1 = new Node(b1, n2)
+          |    val ch = new Chain(b1, b2, b3)
+          |    println(hasAsciiUpper(s))
+          |    println(lowerAsciiMultiExit(s))
+          |    println(countNodes(n1))
+          |    println(matchChain(ch, b3.v))
+          |    println(InitHolder.arr.length)
+          |    val wr = if (args.length > 2) makeWideRecord(b1, b2) else makeWideRecord2(b1, b2)
+          |    println(wr.f7)
+          |    val psc = if (args.length > 3) makePostSafepointCtor(b1, b2) else makePostSafepointCtor2(b1, b2)
+          |    println(psc.b)
+          |    if (args.length == 999) failWithBox(if (args.length > 500) b1 else b2)
+          |  }
+          |}
+          |""".stripMargin
+    )
+
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withBaseName("Main")
+        .withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) { (config, optimized) =>
+      import scala.concurrent.Await
+      import scala.concurrent.ExecutionContext.Implicits.global
+      import scala.concurrent.duration._
+      val proxies =
+        GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+      implicit val platform: PlatformInfo = PlatformInfo(config)
+      implicit val metadata: Metadata =
+        new Metadata(optimized, config, proxies)
+      implicit val logger: build.Logger = config.logger
+
+      val origGenerated = Generate(
+        build.ScalaNative.encodedMainClass(config),
+        optimized.defns ++ proxies
+      )
+      val loweredDefns =
+        Await.result(llvm.CodeGen.lower(origGenerated), 1.minute)
+
+      def findDefnByName(defns: Seq[nir.Defn], sub: String): nir.Defn.Define =
+        defns
+          .collectFirst {
+            case d: nir.Defn.Define if d.name.show.contains(sub) => d
+          }
+          .getOrElse(sys.error(s"Missing defn containing $sub"))
+
+      // 1. Compact-string charAt loop (`Op.Load(Byte|Char)`) is versioned
+      val upperOrig = findDefnByName(origGenerated, "hasAsciiUpper")
+      val upperLow = findDefnByName(loweredDefns, "hasAsciiUpper")
+      HelixBarrierVerifier.verify(upperLow, upperOrig.insts, upperLow.insts)
+      val upperEvacLoads = upperLow.insts.count {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if g == HelixBarriers.GCHelixStateName && idx == HelixBarriers.GCHelixStateEvacIdx.value =>
+          true
+        case _ => false
+      }
+      assertTrue(
+        s"hasAsciiUpper should be loop-versioned with evacActive gate, got $upperEvacLoads evac field GEPs",
+        upperEvacLoads >= 1
+      )
+      // Verify the fast loop was strip-mined (contains fastLatch/refill counter sub by 1 or strip compare)
+      val upperLabels = upperLow.insts.count(_.isInstanceOf[nir.Inst.Label])
+      assertTrue(
+        s"hasAsciiUpper should contain cloned fast/slow versioned loop blocks (labels=$upperLabels)",
+        upperLabels >= 10
+      )
+
+      // 1b. Multi-exit compact-string loop (`lowerAsciiMultiExit`, matching
+      // `HttpMultiMap.lower`: OOB exit using liveOut `i`, early return exit,
+      // and post-loop exit with `upper` + pre-loop length==0 bypass) is versioned
+      val lowerOrig = findDefnByName(origGenerated, "lowerAsciiMultiExit")
+      val lowerLow = findDefnByName(loweredDefns, "lowerAsciiMultiExit")
+      HelixBarrierVerifier.verify(lowerLow, lowerOrig.insts, lowerLow.insts)
+      val lowerLabels = lowerLow.insts.count(_.isInstanceOf[nir.Inst.Label])
+      assertTrue(
+        s"lowerAsciiMultiExit multi-exit compact-string loop should be loop-versioned (labels=$lowerLabels)",
+        lowerLabels >= 12
+      )
+
+      // 2. Non-constant header Op.Module loop (`countNodes`) hoists Sentinel and versions loop
+      val countOrig = findDefnByName(origGenerated, "countNodes")
+      val countLow = findDefnByName(loweredDefns, "countNodes")
+      HelixBarrierVerifier.verify(countLow, countOrig.insts, countLow.insts)
+      val sentinelLoadCalls = countLow.insts.count {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+            if g.show.contains("Sentinel$") && g.show.contains("load") =>
+          true
+        case _ => false
+      }
+      assertEquals(
+        s"countNodes should hoist Sentinel module load out of the versioned loop (expected 1 cold load call)",
+        1,
+        sentinelLoadCalls
+      )
+
+      // 3. Multi-LVB nullable chain (`matchChain`) hoists and reuses cachedIsEvac
+      val chainOrig = findDefnByName(origGenerated, "matchChain")
+      val chainLow = findDefnByName(loweredDefns, "matchChain")
+      HelixBarrierVerifier.verify(chainLow, chainOrig.insts, chainLow.insts)
+      val chainEvacLoads = chainLow.insts.count {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if g == HelixBarriers.GCHelixStateName && idx == HelixBarriers.GCHelixStateEvacIdx.value =>
+          true
+        case _ => false
+      }
+      assertEquals(
+        s"matchChain should hoist a single cached evacActive load across all 6 nullable field loads, got $chainEvacLoads",
+        1,
+        chainEvacLoads
+      )
+
+      // 4. Cold neverReturns method (`failWithBox`) uses compact 1-call load_barrier_fast
+      val failOrig = findDefnByName(origGenerated, "failWithBox")
+      val failLow = findDefnByName(loweredDefns, "failWithBox")
+      HelixBarrierVerifier.verify(failLow, failOrig.insts, failLow.insts)
+      val failFastBarrierCalls = failLow.insts.count {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+            if g == HelixBarriers.GCHelixLoadBarrierFastName =>
+          true
+        case _ => false
+      }
+      assertTrue(
+        s"failWithBox (neverReturns) should use compact scalanative_GC_helix_load_barrier_fast, got $failFastBarrierCalls",
+        failFastBarrierCalls >= 1
+      )
+
+      // 5. Non-module direct Object-subclass constructor (`WideRecord.<init>`)
+      // elides SATB barriers on pre-safepoint field stores while keeping card marks,
+      // whereas post-safepoint store in `PostSafepointCtor.<init>` retains SATB.
+      def countSatbCalls(insts: Seq[nir.Inst]): Int =
+        insts.count {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+              if g == HelixBarriers.GCHelixSatbBarrierName ||
+                g == HelixBarriers.GCHelixSatbBarrierWideName ||
+                g == HelixBarriers.GCHelixSatbFastName ||
+                g == HelixBarriers.GCHelixSatbWideFastName =>
+            true
+          case _ => false
+        }
+      val wideCtorOrigOpt = origGenerated.collectFirst {
+        case d: nir.Defn.Define
+            if d.name.top == nir.Global.Top(
+              "WideRecord"
+            ) && d.name.sig.isCtor =>
+          d
+      }
+      assertTrue(
+        "WideRecord.<init> must remain defined as a standalone constructor (non-vacuous test)",
+        wideCtorOrigOpt.isDefined
+      )
+      wideCtorOrigOpt.foreach { wideCtorOrig =>
+        val wideCtorLow = loweredDefns.collectFirst {
+          case d: nir.Defn.Define if d.name == wideCtorOrig.name => d
+        }.get
+        HelixBarrierVerifier.verify(
+          wideCtorLow,
+          wideCtorOrig.insts,
+          wideCtorLow.insts
+        )
+        assertEquals(
+          "WideRecord.<init> must elide all pre-safepoint SATB barriers on freshly zeroed this",
+          0,
+          countSatbCalls(wideCtorLow.insts)
+        )
+        val wideCardLoads = wideCtorLow.insts.count {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Elem(
+                  _,
+                  nir.Val.Global(g, _),
+                  Seq(_, nir.Val.Int(idx))
+                ),
+                _
+              )
+              if g == HelixBarriers.GCHelixStateName && idx == HelixBarriers.GCHelixStateCardTableBiasIdx.value =>
+            true
+          case _ => false
+        }
+        assertTrue(
+          s"WideRecord.<init> must preserve generational card marks even when eliding SATB, got $wideCardLoads",
+          wideCardLoads >= 1
+        )
+      }
+      val postSfOrigOpt = origGenerated.collectFirst {
+        case d: nir.Defn.Define
+            if d.name.top == nir.Global.Top(
+              "PostSafepointCtor"
+            ) && d.name.sig.isCtor =>
+          d
+      }
+      assertTrue(
+        "PostSafepointCtor.<init> must remain defined as a standalone constructor (non-vacuous test)",
+        postSfOrigOpt.isDefined
+      )
+      postSfOrigOpt.foreach { postSfOrig =>
+        val postSfLow = loweredDefns.collectFirst {
+          case d: nir.Defn.Define if d.name == postSfOrig.name => d
+        }.get
+        HelixBarrierVerifier.verify(
+          postSfLow,
+          postSfOrig.insts,
+          postSfLow.insts
+        )
+        assertTrue(
+          "PostSafepointCtor.<init> must retain SATB barrier for field store after safepoint call",
+          countSatbCalls(postSfLow.insts) >= 1
+        )
+        // Negative Gate-A oracle: stripping the post-safepoint SATB call must
+        // be rejected by HelixBarrierVerifier with rule V3.
+        val strippedSatbInsts = postSfLow.insts.filterNot {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
+              if g == HelixBarriers.GCHelixSatbBarrierName ||
+                g == HelixBarriers.GCHelixSatbBarrierWideName ||
+                g == HelixBarriers.GCHelixSatbFastName ||
+                g == HelixBarriers.GCHelixSatbWideFastName =>
+            true
+          case _ => false
+        }
+        val ex = assertThrows(
+          classOf[HelixBarrierVerificationException],
+          () =>
+            HelixBarrierVerifier.verify(
+              postSfLow,
+              postSfOrig.insts,
+              strippedSatbInsts
+            )
+        )
+        assertEquals(
+          "Stripping post-safepoint SATB in PostSafepointCtor.<init> must fail V3",
+          "V3",
+          ex.rule
+        )
+      }
     }
   }
 }
