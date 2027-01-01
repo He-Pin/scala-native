@@ -270,6 +270,11 @@ def _empty_telemetry() -> Dict[str, Any]:
         "same_bucket_stack_events": 0,
         "stalled_thrash_events": 0,
         "stalled_max": 0,
+        "crdt_diag_count": 0,
+        "crdt_active_cards": 0,
+        "crdt_1_2_cards": 0,
+        "crdt_overflow_cards": 0,
+        "crdt_max_build_rset_ms": 0.0,
     }
 
 
@@ -292,6 +297,10 @@ def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         "join_oversubscribed_skipped_specials_events",
         "same_bucket_stack_events",
         "stalled_thrash_events",
+        "crdt_diag_count",
+        "crdt_active_cards",
+        "crdt_1_2_cards",
+        "crdt_overflow_cards",
     ):
         dst[k] = int(dst.get(k, 0)) + int(src.get(k, 0))
     for k in (
@@ -322,6 +331,7 @@ def _merge_telemetry(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         "csv_old_mark_p99_ms",
         "csv_old_group_p99_ms",
         "csv_alloc_stall_p99_ms",
+        "crdt_max_build_rset_ms",
     ):
         dst[k] = max(float(dst.get(k, 0.0)), float(src.get(k, 0.0)))
     for k in (
@@ -497,6 +507,15 @@ def parse_diag_stderr(
                 pending_by_phase[phase] = kv
             elif tag == "HELIX_DIAG_SATB":
                 satb_fallbacks += 1
+            elif tag == "HELIX_DIAG_CRDT":
+                telem["crdt_diag_count"] += 1
+                telem["crdt_active_cards"] += _as_int(kv.get("cards", 0))
+                telem["crdt_1_2_cards"] += _as_int(kv.get("c1_2", 0))
+                telem["crdt_overflow_cards"] += _as_int(kv.get("ovf", 0))
+                telem["crdt_max_build_rset_ms"] = max(
+                    telem["crdt_max_build_rset_ms"],
+                    _as_float(kv.get("build_rset_ms", 0.0)),
+                )
             elif tag == "HELIX_DIAG_YC":
                 telem["yc_diag_count"] += 1
                 cyc_ms = _as_float(kv.get("cycle", 0.0))

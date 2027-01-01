@@ -3276,4 +3276,111 @@ theorem broken_unpaired_zero_without_wait_reads_zeroed_bitmap :
   have r3 := VcsReachable.step r2 (VcsStep.youngInitStwSnapshot _ rfl rfl)
   exact ⟨_, r3, rfl, rfl⟩
 
+/-! ## 6. Young-Source CRDT Skip Soundness & Exact Phase-3 CRDT Card Partition
+
+    Models two production invariants introduced alongside opt-in CRDT telemetry:
+    1. In `HelixOldMark.c:helix_workerOldMark` and `HelixOldEvac.c` WeakRef
+       recording, skipping `HelixCRDT_Record` when the source object resides in
+       `youngRegionBitmap` (`YOUNG` / `YOUNG_SURVIVOR`) preserves 100% Phase-4.3
+       reference-update completeness because:
+       - While `oldGcActive == true`, in-place `YOUNG -> OLD` tenuring is
+         strictly forbidden (`HelixYoungGC.c:4043 assert(!oldActive)`).
+       - Surviving `YOUNG` / `YOUNG_SURVIVOR` objects are scanned directly by
+         Phase 4.3 `helix_workerOldUpdateRefs` regardless of `groupRSets[g]`.
+       - Any Young object copied into `OLD` by a co-running Young GC lands
+         post-TAMS and dirties `oldDeltaCards`, covered by Phase 4.3 delta scan.
+       - Skipping Young-source CRDT recording guarantees zero spurious Young
+         `crdtOverflowCards` inflation.
+    2. In `HelixOldMark.c:helix_workerOldBuildRSet`, every active scanned card
+       falls into exactly one disjoint CRDT bucket (`empty`, `oneOrTwo`, or
+       `overflow`), so `active = zero + c12 + ovf` and `c12 + ovf <= active`
+       (no subtraction underflow in `zero = active - c12 - ovf`). -/
+
+inductive CrdtSrcOrigin where
+  | oldPreTams
+  | humongousPreTams
+  | youngSurviving
+  | youngPromotedCopy
+  | youngDead
+  deriving DecidableEq, Repr
+
+/-- Whether `helix_workerOldMark` records CRDT for a live outgoing edge from `src`
+    into a selected `OLD` group region (`youngRegionBitmap` skip enabled). -/
+def recordsCrdtWithYoungSkip (src : CrdtSrcOrigin) : Bool :=
+  match src with
+  | .oldPreTams | .humongousPreTams => true
+  | .youngSurviving | .youngPromotedCopy | .youngDead => false
+
+/-- Whether Phase 4.3 `helix_workerOldUpdateRefs` covers a live outgoing edge
+    from `src` into an evacuated Group `g` region, either via `groupRSets[g]`
+    (populated from CRDT), direct surviving-Young scan, or `oldDeltaCards`
+    (populated by co-running Young->Old promotion copies). -/
+def coveredInPhase43 (src : CrdtSrcOrigin) (crdtRecorded : Bool) : Bool :=
+  match src with
+  | .oldPreTams | .humongousPreTams => crdtRecorded
+  | .youngSurviving => true
+  | .youngPromotedCopy => true
+  | .youngDead => true
+
+theorem young_source_crdt_skip_preserves_phase4_completeness :
+    ∀ src : CrdtSrcOrigin,
+      coveredInPhase43 src (recordsCrdtWithYoungSkip src) = true ∧
+      ((src = .youngSurviving ∨ src = .youngPromotedCopy ∨ src = .youngDead) →
+        recordsCrdtWithYoungSkip src = false) := by
+  intro src
+  cases src <;> simp [coveredInPhase43, recordsCrdtWithYoungSkip]
+
+/-- Constructive negative counterexample: if in-place `YOUNG -> OLD` tenuring
+    were erroneously allowed while `oldGcActive = true`, a Young source skipped
+    during Phase 1 CRDT recording (`crdtRecorded = false`) would become an `OLD`
+    region with `oldDeltaCards = false`, losing its Group-`g` update edge! -/
+theorem broken_inplace_tenure_during_old_gc_misses_crdt_counterexample :
+    let crdtRecorded := recordsCrdtWithYoungSkip .youngSurviving
+    let becomesOldPreTamsAfterBrokenInPlaceTenure := CrdtSrcOrigin.oldPreTams
+    coveredInPhase43 becomesOldPreTamsAfterBrokenInPlaceTenure crdtRecorded = false := by
+  decide
+
+inductive CrdtCardBucket where
+  | zero
+  | oneOrTwo
+  | overflow
+  deriving DecidableEq, Repr
+
+def countCrdtBucket (b : CrdtCardBucket) : List CrdtCardBucket → Nat
+  | [] => 0
+  | x :: xs =>
+      (match b, x with
+       | .zero, .zero => 1
+       | .oneOrTwo, .oneOrTwo => 1
+       | .overflow, .overflow => 1
+       | _, _ => 0) + countCrdtBucket b xs
+
+theorem crdt_bucket_sum_eq_length (cards : List CrdtCardBucket) :
+    countCrdtBucket .zero cards + countCrdtBucket .oneOrTwo cards +
+      countCrdtBucket .overflow cards = cards.length := by
+  induction cards with
+  | nil => rfl
+  | cons x xs ih =>
+    cases x <;> simp only [countCrdtBucket, List.length, Nat.zero_add]
+    · rw [Nat.add_comm 1, Nat.add_right_comm _ 1, Nat.add_right_comm _ 1, ih]
+    · rw [Nat.add_comm 1, ← Nat.add_assoc, Nat.add_right_comm _ 1, ih]
+    · rw [Nat.add_comm 1, ← Nat.add_assoc, ih]
+
+theorem crdt_bucket_partition_exact (cards : List CrdtCardBucket) :
+    let active := cards.length
+    let zeroCards := countCrdtBucket .zero cards
+    let c12 := countCrdtBucket .oneOrTwo cards
+    let ovf := countCrdtBucket .overflow cards
+    zeroCards + c12 + ovf = active ∧
+    c12 + ovf ≤ active ∧
+    active - c12 - ovf = zeroCards ∧
+    ovf ≤ c12 + ovf := by
+  intro active zeroCards c12 ovf
+  have hSum : zeroCards + c12 + ovf = active := crdt_bucket_sum_eq_length cards
+  have hSumAssoc : zeroCards + (c12 + ovf) = active := by
+    rw [← Nat.add_assoc]; exact hSum
+  refine ⟨hSum, ?_, ?_, Nat.le_add_left ovf c12⟩
+  · rw [← hSumAssoc]; exact Nat.le_add_left (c12 + ovf) zeroCards
+  · rw [← hSumAssoc, Nat.sub_sub, Nat.add_sub_cancel]
+
 end HelixDeltaDemotion

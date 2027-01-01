@@ -175,6 +175,14 @@ void HelixSynchronizer_RecordSatbFallback(uint64_t startNs, uint64_t unacked,
                                           uint64_t unmgdPending,
                                           uint64_t waitNs);
 
+// Record per-Old-GC Phase 3 CRDT card-bucket telemetry into `GC_STATS_FILE` as
+// a 6-column `crdt_stats,old_build_rset,<start_ns>,<active>,<c1_2>,<overflow>`
+// CSV row (strictly outside STW; zero overhead when `GC_STATS_FILE` is
+// disabled).
+void HelixSynchronizer_RecordCrdtStats(uint64_t startNs, uint64_t activeCards,
+                                       uint64_t crdt12Cards,
+                                       uint64_t overflowCards);
+
 // Named Synchronizer_yield so shared/SafepointPollTrampoline.c binds directly.
 void Synchronizer_yield(void);
 

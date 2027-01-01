@@ -729,7 +729,10 @@ run_lean_2c_delta() {
     "HelixDeltaDemotion.verified_card_scan_steady_state_zero_walks" \
     "HelixDeltaDemotion.verified_card_scan_corunning_quarantine_witness" \
     "HelixDeltaDemotion.broken_toctou_mismatch_corrupts_interior" \
-    "HelixDeltaDemotion.broken_unpaired_zero_without_wait_reads_zeroed_bitmap"
+    "HelixDeltaDemotion.broken_unpaired_zero_without_wait_reads_zeroed_bitmap" \
+    "HelixDeltaDemotion.young_source_crdt_skip_preserves_phase4_completeness" \
+    "HelixDeltaDemotion.broken_inplace_tenure_during_old_gc_misses_crdt_counterexample" \
+    "HelixDeltaDemotion.crdt_bucket_partition_exact"
 }
 
 run_lean_2d_barriers() {

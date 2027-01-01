@@ -1162,6 +1162,9 @@ class HelixHeapPacingSim:
         if max_g <= 0 or max_g > HELIX_MAX_GROUPS:
             max_g = HELIX_MAX_GROUPS
         total_heap_bytes = self.committed * self.region_size
+        # Keep the broken simulator uncapped on < 2 GiB heaps as well so Gate A
+        # Self-Test 7b proves our continuous proportional cap closes the < 2 GiB
+        # bimodal blowout blind spot.
         group_live_cap = (
             HELIX_OLD_GROUP_MAX_LIVE_BYTES
             if total_heap_bytes >= (2 << 30) and max_g >= 4
@@ -2179,6 +2182,53 @@ def run_gate_a_self_test() -> None:
         f"  [Self-Test 7 PASS] Caught bimodal Group-31 cap blowout "
         f"(broken maxGrp={broken_max_grp // (1 << 20)}MB vs fixed maxGrp={fixed_max_grp // (1 << 20)}MB, "
         f"groups={len(fixed_plan.groups)}, selected={fixed_plan.total_selected_regions})."
+    )
+
+    # 7b. < 2 GiB bimodal heap (1 GiB: 400 sparse 1-5% + 400 dense 70-84%, 128
+    # free): legacy >= 2 GiB-only cap left < 2 GiB heaps uncapped (Group 1 =
+    # 301 MiB > 256 MiB!), whereas continuous proportional cap
+    # `clamp(totalHeapBytes >> 3, regionSize, 256 MiB)` caps every group at
+    # <= 128 MiB (12.5% of heap) without breaking tight 512 MiB 92% snowball.
+    def _build_sub2g_bimodal_sim(broken_flag: bool) -> HelixHeapPacingSim:
+        sim = HelixHeapPacingSim(
+            min_heap_bytes=1024 << 20,
+            max_heap_bytes=1024 << 20,
+            region_size=1 << 20,
+            cores=8,
+            broken_uncapped_last_group=broken_flag,
+        )
+        sim.old_regions = [
+            OldRegionSim(
+                region_id=i + 1,
+                live_bytes=(
+                    ((1 << 20) * (1 + (i * 4) // 399)) // 100
+                    if i < 400
+                    else ((1 << 20) * (70 + ((i - 400) * 14) // 399)) // 100
+                ),
+                pinned=False,
+            )
+            for i in range(800)
+        ]
+        sim.recompute_free_regions()
+        return sim
+
+    broken_sub2g = _build_sub2g_bimodal_sim(True).grouping_construct_groups()
+    fixed_sub2g = _build_sub2g_bimodal_sim(False).grouping_construct_groups()
+    broken_sub2g_max = max(sum(r.live_bytes for r in g) for g in broken_sub2g.groups)
+    fixed_sub2g_max = max(sum(r.live_bytes for r in g) for g in fixed_sub2g.groups)
+    assert broken_sub2g_max > HELIX_OLD_GROUP_MAX_LIVE_BYTES, (
+        f"Self-test 7b failed: expected broken 1G bimodal max > 256 MiB, got {broken_sub2g_max // (1 << 20)} MiB"
+    )
+    assert fixed_sub2g_max <= (128 << 20), (
+        f"Self-test 7b failed: fixed 1G bimodal max {fixed_sub2g_max // (1 << 20)} MiB > 128 MiB"
+    )
+    assert fixed_sub2g.total_selected_regions == 800, (
+        f"Self-test 7b failed: expected 800 selected regions, got {fixed_sub2g.total_selected_regions}"
+    )
+    print(
+        f"  [Self-Test 7b PASS] Caught < 2 GiB bimodal Group-1 blowout "
+        f"(broken 1G maxGrp={broken_sub2g_max // (1 << 20)}MB > 256MB vs "
+        f"fixed maxGrp={fixed_sub2g_max // (1 << 20)}MB <= 128MB, groups={len(fixed_sub2g.groups)})."
     )
 
     # 8. Caffeine WindowClimber-inspired fixed-point Young-ratio climber:
@@ -3282,11 +3332,11 @@ class HelixPacingStateMachine(RuleBasedStateMachine):
         plan = self.sim.grouping_construct_groups()
         assert len(plan.groups) <= self.sim.max_groups
         total_heap_bytes = self.sim.committed * self.sim.region_size
-        group_live_cap = (
-            HELIX_OLD_GROUP_MAX_LIVE_BYTES
-            if total_heap_bytes >= (2 << 30) and self.sim.max_groups >= 4
-            else (1 << 62)
-        )
+        if self.sim.max_groups >= 4:
+            prop_cap = max(total_heap_bytes >> 3, self.sim.region_size)
+            group_live_cap = min(prop_cap, HELIX_OLD_GROUP_MAX_LIVE_BYTES)
+        else:
+            group_live_cap = 1 << 62
         for idx, g in enumerate(plan.groups):
             grp_live = sum(r.live_bytes for r in g)
             max_single = max(r.live_bytes for r in g)

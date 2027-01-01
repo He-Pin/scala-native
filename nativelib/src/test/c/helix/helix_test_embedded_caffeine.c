@@ -3914,6 +3914,7 @@ NOINLINE void test_req79_ttsp_budget_trim_and_crdt_stats(void) {
     bool sawHeader = false;
     bool sawStwPause = false;
     bool sawCrdtPhase = false;
+    bool sawCrdtStats = false;
     char line[256];
     while (fgets(line, sizeof(line), sf) != NULL) {
         if (strncmp(line, "event_type,phase,", 17) == 0) {
@@ -3922,6 +3923,13 @@ NOINLINE void test_req79_ttsp_budget_trim_and_crdt_stats(void) {
             sawStwPause = true;
         } else if (strncmp(line, "concurrent_phase,old_crdt,", 26) == 0) {
             sawCrdtPhase = true;
+        } else if (strncmp(line, "crdt_stats,old_build_rset,", 26) == 0) {
+            unsigned long long ts = 0ULL, act = 0ULL, c12 = 0ULL, ovf = 0ULL;
+            int parsed =
+                sscanf(line + 26, "%llu,%llu,%llu,%llu", &ts, &act, &c12, &ovf);
+            assert(parsed == 4);
+            assert(act > 0ULL && act >= c12 + ovf);
+            sawCrdtStats = true;
         }
     }
     fclose(sf);
@@ -3929,6 +3937,38 @@ NOINLINE void test_req79_ttsp_budget_trim_and_crdt_stats(void) {
     assert(sawHeader);
     assert(sawStwPause);
     assert(sawCrdtPhase);
+    assert(sawCrdtStats);
+
+    // 76G. Verify Young-source objects do NOT record wasted CRDT entries or
+    //      false `crdtOverflowCards` during Old Mark: place a fresh Young
+    //      Object[] referencing promoted Old objects, run Old Mark, and verify
+    //      its Young card stays 0 in `helixHeap.crdt`.
+    {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        ArrayHeader *yHolder = (ArrayHeader *)scalanative_GC_alloc(
+            objArrayRtti, sizeof(ArrayHeader) + 8U * sizeof(HelixRef_t));
+        assert(yHolder != NULL);
+        yHolder->length = 8;
+        yHolder->stride = (int32_t)sizeof(HelixRef_t);
+        HelixAtomicRef_t *ySlots = (HelixAtomicRef_t *)(yHolder + 1);
+        for (int k = 0; k < 8; k++) {
+            helixStoreRef(&ySlots[k], t76Roots[0]);
+        }
+        t76Roots[15] = (void *)yHolder;
+        size_t yCard = HelixHeap_CardIndex(&helixHeap, (uintptr_t)&ySlots[0]);
+        uint32_t yReg =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)&ySlots[0]);
+        HelixRegionState ySt = (HelixRegionState)atomic_load_explicit(
+            &helixHeap.regions[yReg].state, memory_order_acquire);
+        assert(ySt == HELIX_REGION_YOUNG || ySt == HELIX_REGION_YOUNG_SURVIVOR);
+        double savedThresh = helixHeap.liveThreshold;
+        helixHeap.liveThreshold = 0.002;
+        HelixCollector_CollectOld(&helixHeap, true);
+        helixHeap.liveThreshold = savedThresh;
+        assert(HelixCRDT_Load(&helixHeap.crdt, yCard) == 0U);
+        t76Roots[15] = NULL;
+    }
 
     memset(t76Roots, 0, sizeof(t76Roots));
     scalanative_GC_remove_roots(&t76Roots[0], &t76Roots[16]);

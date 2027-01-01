@@ -331,6 +331,121 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
         }
         HelixGroupPlan_Destroy(&bmPlan);
         free(bmRegs);
+
+        // Adversarial < 2 GiB bimodal distributions (512 MiB & 1 GiB heaps:
+        // 400 x 1-5% sparse + 400 x 70-84% dense, 128 free): verify continuous
+        // proportional cap `clamp(totalHeapBytes >> 3, regionSize, 256 MiB)`
+        // strictly bounds every group <= 12.5% of heap (zero 30%+ Group 1
+        // blowout), while tight escalated 92%-dense 512 MiB heaps retain full
+        // hand-over-hand snowball compaction.
+        const size_t sub2gRegSizes[2] = {(size_t)512U << 10,
+                                         (size_t)1024U << 10};
+        for (int cfg = 0; cfg < 2; cfg++) {
+            const uint32_t subCount = 1024U;
+            const size_t subRegSz = sub2gRegSizes[cfg];
+            const size_t subCap =
+                (size_t)(((uint64_t)subCount * (uint64_t)subRegSz) >> 3);
+            HelixRegion *subRegs = (HelixRegion *)helixTestAlignedCalloc(
+                _Alignof(HelixRegion), (size_t)subCount * sizeof(HelixRegion));
+            for (uint32_t i = 0U; i < subCount; i++) {
+                subRegs[i].id = i;
+                atomic_init(&subRegs[i].permanentPinCount, 0U);
+                atomic_init(&subRegs[i].cyclePinned, 0U);
+                atomic_init(&subRegs[i].groupId, -1);
+                if (i < 400U) {
+                    atomic_init(&subRegs[i].state, HELIX_REGION_OLD);
+                    atomic_init(&subRegs[i].tams,
+                                (uintptr_t)(i + 1U) * subRegSz);
+                    atomic_init(&subRegs[i].top,
+                                (uintptr_t)(i + 1U) * subRegSz);
+                    size_t live = (subRegSz * (1U + (i * 4U) / 399U)) / 100U;
+                    atomic_init(&subRegs[i].liveBytes, live);
+                } else if (i < 800U) {
+                    atomic_init(&subRegs[i].state, HELIX_REGION_OLD);
+                    atomic_init(&subRegs[i].tams,
+                                (uintptr_t)(i + 1U) * subRegSz);
+                    atomic_init(&subRegs[i].top,
+                                (uintptr_t)(i + 1U) * subRegSz);
+                    size_t live =
+                        (subRegSz * (70U + ((i - 400U) * 14U) / 399U)) / 100U;
+                    atomic_init(&subRegs[i].liveBytes, live);
+                } else {
+                    atomic_init(&subRegs[i].state, HELIX_REGION_FREE);
+                }
+            }
+            HelixGroupPlan subPlan;
+            HelixGroupPlan_Init(&subPlan);
+            HelixGroupingInput subIn = {
+                .regions = subRegs,
+                .regionCount = subCount,
+                .regionSize = subRegSz,
+                .freeRegionCount = 128U,
+                .promotionRateBytesPerSec = 0.0,
+                .estimatedGcTimeSec = 0.01,
+                .liveThreshold = 0.85,
+                .youngRatio = 0.85,
+                .maxGroups = HELIX_MAX_GROUPS,
+                .activeCopyRegionIds = NULL,
+                .activeCopyRegionCount = 0U,
+            };
+            HelixGrouping_ConstructGroups(&subIn, &subPlan);
+            assert(subPlan.groupCount >= 4U &&
+                   subPlan.groupCount <= HELIX_MAX_GROUPS);
+            assert(subPlan.totalSelectedRegions == 800U);
+            for (uint32_t g = 0U; g < subPlan.groupCount; g++) {
+                assert(subPlan.groups[g].totalLiveBytes <= subCap);
+            }
+            HelixGroupPlan_Destroy(&subPlan);
+            free(subRegs);
+        }
+
+        // Regression guard: tight escalated 92%-dense 512 MiB heap (only 8 free
+        // regions) MUST retain full hand-over-hand snowball compaction (>= 300
+        // regions selected across 32 groups).
+        {
+            const uint32_t tightCount = 1024U;
+            const size_t tightRegSz = (size_t)512U << 10;
+            HelixRegion *tightRegs = (HelixRegion *)helixTestAlignedCalloc(
+                _Alignof(HelixRegion),
+                (size_t)tightCount * sizeof(HelixRegion));
+            for (uint32_t i = 0U; i < tightCount; i++) {
+                tightRegs[i].id = i;
+                atomic_init(&tightRegs[i].permanentPinCount, 0U);
+                atomic_init(&tightRegs[i].cyclePinned, 0U);
+                atomic_init(&tightRegs[i].groupId, -1);
+                if (i < 960U) {
+                    atomic_init(&tightRegs[i].state, HELIX_REGION_OLD);
+                    atomic_init(&tightRegs[i].tams,
+                                (uintptr_t)(i + 1U) * tightRegSz);
+                    atomic_init(&tightRegs[i].top,
+                                (uintptr_t)(i + 1U) * tightRegSz);
+                    size_t live = (tightRegSz * (88U + (i * 6U) / 959U)) / 100U;
+                    atomic_init(&tightRegs[i].liveBytes, live);
+                } else {
+                    atomic_init(&tightRegs[i].state, HELIX_REGION_FREE);
+                }
+            }
+            HelixGroupPlan tightPlan;
+            HelixGroupPlan_Init(&tightPlan);
+            HelixGroupingInput tightIn = {
+                .regions = tightRegs,
+                .regionCount = tightCount,
+                .regionSize = tightRegSz,
+                .freeRegionCount = 8U,
+                .promotionRateBytesPerSec = 0.0,
+                .estimatedGcTimeSec = 0.01,
+                .liveThreshold = 0.95,
+                .youngRatio = 0.85,
+                .maxGroups = HELIX_MAX_GROUPS,
+                .activeCopyRegionIds = NULL,
+                .activeCopyRegionCount = 0U,
+            };
+            HelixGrouping_ConstructGroups(&tightIn, &tightPlan);
+            assert(tightPlan.groupCount == HELIX_MAX_GROUPS);
+            assert(tightPlan.totalSelectedRegions >= 300U);
+            HelixGroupPlan_Destroy(&tightPlan);
+            free(tightRegs);
+        }
     }
 
     // 3b. Finish-Group-g weakSlot & specialObject pruning on unpinned

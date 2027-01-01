@@ -1090,6 +1090,10 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
         summary_yc_count = 0
         summary_promoted_bytes = 0
         summary_satb_fallbacks = 0
+        crdt_cycles = 0
+        crdt_active_sum = 0
+        crdt_12_sum = 0
+        crdt_ovf_sum = 0
         with path.open("r", errors="replace") as f:
             for row in csv.reader(f):
                 if not row:
@@ -1101,6 +1105,7 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
                     "satb_fallback",
                     "gc_summary",
                     "alloc_stall",
+                    "crdt_stats",
                 ):
                     continue
                 if len(row) < 6:
@@ -1131,6 +1136,12 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
                         )
                     continue
                 if ev_type == "alloc_stall":
+                    continue
+                if ev_type == "crdt_stats":
+                    crdt_cycles += 1
+                    crdt_active_sum += ttsp_ns
+                    crdt_12_sum += work_ns
+                    crdt_ovf_sum += tot_ns
                     continue
                 if ev_type == "concurrent_phase":
                     conc_work[phase].append(work_ns / 1e6)
@@ -1214,6 +1225,21 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
         out["crdt_cnt"] = len(crdt_vals)
         out["crdt_total_ms"] = round(sum(crdt_vals), 3) if crdt_vals else 0.0
         out["crdt_max_ms"] = round(max(crdt_vals), 3) if crdt_vals else 0.0
+        if crdt_cycles > 0:
+            crdt_dirty_sum = crdt_12_sum + crdt_ovf_sum
+            crdt_zero_sum = max(0, crdt_active_sum - crdt_dirty_sum)
+            out["crdt_stats"] = {
+                "cycles": crdt_cycles,
+                "active_cards": crdt_active_sum,
+                "zero_cards": crdt_zero_sum,
+                "c1_2_cards": crdt_12_sum,
+                "overflow_cards": crdt_ovf_sum,
+                "overflow_rate_pct": round(
+                    100.0 * crdt_ovf_sum / crdt_dirty_sum, 2
+                )
+                if crdt_dirty_sum > 0
+                else 0.0,
+            }
         out["top_pauses"] = [
             {
                 "total_ms": round(t, 3),

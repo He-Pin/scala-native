@@ -3047,6 +3047,11 @@ finish_assist_batch:
 static inline void
 helix_tenurePinnedYoungRegionInPlaceSTW(HelixHeap *heap, uint32_t regionId,
                                         HelixRegion *r, HelixRegionState st) {
+    // In-place Young->OLD tenuring is strictly forbidden while an Old GC cycle
+    // is active (`HelixOldMark.c` skips CRDT writes for Young source regions
+    // relying on this invariant so surviving Young regions remain scanned in
+    // Phase 4.3 rather than turning into un-CRDT'd Old regions).
+    assert(!atomic_load_explicit(&heap->oldGcActive, memory_order_acquire));
     // Clear Young cycle pin immediately before tenuring to OLD (which clears
     // this region from youngRegionBitmap).
     // CRITICAL: Preserve any existing `r->tams > base` from a prior Full-STW or

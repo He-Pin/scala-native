@@ -447,7 +447,7 @@ run_case_gate() {
       fi
       case "$d" in
         --32|--64|--no-array-field-sensitivity|--drop-unused-functions|--z3) ;;
-        --arch|--sat-solver|--external-sat-solver) skip_next=1 ;;
+        --arch|--sat-solver|--external-sat-solver|--unwind) skip_next=1 ;;
         *) clang_defs+=("$d") ;;
       esac
     done
@@ -526,8 +526,12 @@ PSI_UNWIND="mcFindNewline.0:42,mcBytesEq.0:10,mcParseU64Span.0:8,mcParseU64Span.
 ELASTIC_UNWIND="HelixPolicy_Isqrt64.0:33,HelixPolicy_AlignMonotonicDeadlineNs.0:13"
 ELASTIC_32_UNWIND="HelixPolicy_Isqrt64.0:33,HelixPolicy_AlignMonotonicDeadlineNs.0:13,helixMulDiv64ExactLtDenom.0:65"
 
+SUB2G_GROUPING_UNWIND="main.0:12,main.1:12,main.2:12,main.3:12,main.4:12,HelixGrouping_ConstructGroups.0:12,HelixGrouping_ConstructGroups.1:12,HelixGrouping_ConstructGroups.2:12,HelixGrouping_ConstructGroups.3:12,HelixGrouping_ConstructGroups.4:12,HelixGrouping_ConstructGroups.5:12,HelixGrouping_ConstructGroups.6:12,HelixGrouping_ConstructGroups.7:12"
+
 register_case 22 1 "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c" "" --drop-unused-functions
 register_case 24 1 "HelixGrouping --32 (32-bit 256MiB cap & totalHeap uint64)" "cbmc_grouping_harness.c" "" --drop-unused-functions --32 --arch i386
+register_case 25 1 "HelixGrouping (<2GiB continuous proportional 12.5% cap)" "cbmc_grouping_harness.c" "$SUB2G_GROUPING_UNWIND" --drop-unused-functions -DHELIX_CBMC_SUB2G_MODEL=1
+register_case 26 1 "HelixGrouping --32 (<2GiB continuous proportional 12.5% cap)" "cbmc_grouping_harness.c" "$SUB2G_GROUPING_UNWIND" --drop-unused-functions -DHELIX_CBMC_SUB2G_MODEL=1 --32 --arch i386
 register_case 28 1 "HelixGrouping (4x Medium Super-Region atomicity & pin closure)" "cbmc_grouping_harness.c" "" --drop-unused-functions -DHELIX_CBMC_SUPER_MODEL=1
 register_case 18 0 "HelixGrouping (trackedRegionSortKey 64-bit total-order isomorphism)" "cbmc_grouping_harness.c" "" --drop-unused-functions -DHELIX_CBMC_SORT_KEY_MODEL=1
 register_case 35 0 "HelixGrouping --32 (trackedRegionSortKey 32-bit total-order isomorphism)" "cbmc_grouping_harness.c" "" --drop-unused-functions -DHELIX_CBMC_SORT_KEY_MODEL=1 --32 --arch i386

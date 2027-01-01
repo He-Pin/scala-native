@@ -1780,4 +1780,81 @@ theorem tenuring_age_guard_grpc_witness :
     b128.backoffCycles = 128 ∧ bCap.backoffCycles = 128 ∧ bClr.backoffCycles = 0 := by
   decide
 
+/-! ## 9. Continuous Proportional Old-Group Live-Byte Cap (`HelixGrouping.c`)
+    Exact 1:1 mirror of `groupLiveCap` in `HelixGrouping_ConstructGroups`:
+    `clamp(totalHeapBytes / 8, regionSize, HELIX_OLD_GROUP_MAX_LIVE_BYTES)` when
+    `maxGroups >= 4`, with exact continuity at `2 GiB` (`2 GiB / 8 == 256 MiB`)
+    and singleton forward-progress preservation (`group.count == 0`). -/
+
+def HELIX_OLD_GROUP_MAX_LIVE_BYTES_NAT : Nat := 268435456 -- 256 MiB
+
+def computeGroupLiveCap (totalHeapBytes regionSize maxGroups : Nat) : Nat :=
+  if maxGroups < 4 then
+    totalHeapBytes
+  else
+    minNat (maxNat (totalHeapBytes / 8) regionSize) HELIX_OLD_GROUP_MAX_LIVE_BYTES_NAT
+
+theorem groupLiveCap_continuous_at_2GiB (regionSize maxGroups : Nat)
+    (hReg : regionSize ≤ HELIX_OLD_GROUP_MAX_LIVE_BYTES_NAT)
+    (hMaxG : 4 ≤ maxGroups) :
+    computeGroupLiveCap 2147483648 regionSize maxGroups =
+      HELIX_OLD_GROUP_MAX_LIVE_BYTES_NAT := by
+  unfold computeGroupLiveCap maxNat minNat HELIX_OLD_GROUP_MAX_LIVE_BYTES_NAT at *
+  have hNotLt : ¬ (maxGroups < 4) := by omega
+  simp only [hNotLt, ↓reduceIte]
+  split <;> split <;> omega
+
+theorem groupLiveCap_monotone_in_heap (h1 h2 regionSize maxGroups : Nat)
+    (hLe : h1 ≤ h2) (hMaxG : 4 ≤ maxGroups) :
+    computeGroupLiveCap h1 regionSize maxGroups ≤
+      computeGroupLiveCap h2 regionSize maxGroups := by
+  unfold computeGroupLiveCap maxNat minNat HELIX_OLD_GROUP_MAX_LIVE_BYTES_NAT
+  have hNotLt : ¬ (maxGroups < 4) := by omega
+  simp only [hNotLt, ↓reduceIte]
+  have hDiv : h1 / 8 ≤ h2 / 8 := by omega
+  repeat (first | omega | split)
+
+theorem groupLiveCap_bounds (totalHeapBytes regionSize maxGroups : Nat)
+    (hReg : regionSize ≤ HELIX_OLD_GROUP_MAX_LIVE_BYTES_NAT)
+    (hMaxG : 4 ≤ maxGroups) :
+    regionSize ≤ computeGroupLiveCap totalHeapBytes regionSize maxGroups ∧
+    computeGroupLiveCap totalHeapBytes regionSize maxGroups ≤
+      HELIX_OLD_GROUP_MAX_LIVE_BYTES_NAT ∧
+    (8 * regionSize ≤ totalHeapBytes →
+      computeGroupLiveCap totalHeapBytes regionSize maxGroups ≤
+        totalHeapBytes / 8) := by
+  unfold computeGroupLiveCap maxNat minNat HELIX_OLD_GROUP_MAX_LIVE_BYTES_NAT at *
+  have hNotLt : ¬ (maxGroups < 4) := by omega
+  simp only [hNotLt, ↓reduceIte]
+  refine ⟨?_, ?_, ?_⟩
+  · repeat (first | omega | split)
+  · repeat (first | omega | split)
+  · intro hGe8
+    have hDivGe : regionSize ≤ totalHeapBytes / 8 := by omega
+    repeat (first | omega | split)
+
+/-- Constructive `< 2 GiB` bimodal witness & legacy cliff counterexample:
+    - Exact caps across 64M / 256M / 512M / 1G / 1.75G / 2G / 16G heaps
+      (continuous at `2 GiB`, zero cliff at `1.75G -> 2G`);
+    - Legacy `< 2 GiB` uncapped policy allowed Group 1 on `1 GiB` (`301 MiB`)
+      and `1.75 GiB` (`544 MiB`) bimodal heaps to breach even the `256 MiB`
+      large-heap cap (`> 256 MiB`), whereas `computeGroupLiveCap` strictly
+      caps them at `128 MiB` and `224 MiB` (`12.5%` of heap) while keeping
+      `16.64 MiB <= 64 MiB` on tight `512 MiB` 92%-dense snowballing. -/
+theorem groupLiveCap_sub2g_bimodal_witness_and_legacy_counterexample :
+    computeGroupLiveCap (64 * 1048576) (256 * 1024) 32 = 8 * 1048576 ∧
+    computeGroupLiveCap (256 * 1048576) (256 * 1024) 32 = 32 * 1048576 ∧
+    computeGroupLiveCap (512 * 1048576) (512 * 1024) 32 = 64 * 1048576 ∧
+    computeGroupLiveCap (1024 * 1048576) (1024 * 1024) 32 = 128 * 1048576 ∧
+    computeGroupLiveCap (1792 * 1048576) (1024 * 1024) 32 = 224 * 1048576 ∧
+    computeGroupLiveCap (2048 * 1048576) (1024 * 1024) 32 = 256 * 1048576 ∧
+    computeGroupLiveCap (16384 * 1048576) (2048 * 1024) 32 = 256 * 1048576 ∧
+    -- Tight 512M 92%-dense snowball peak (16.64 MiB) stays well under 64 MiB cap:
+    17448960 ≤ computeGroupLiveCap (512 * 1048576) (512 * 1024) 32 ∧
+    -- Legacy `< 2 GiB` uncapped Group 1 blowout on 1G (301M) and 1.75G (544M)
+    -- exceeded even the 256 MiB >=2G ceiling:
+    HELIX_OLD_GROUP_MAX_LIVE_BYTES_NAT < 301 * 1048576 ∧
+    HELIX_OLD_GROUP_MAX_LIVE_BYTES_NAT < 544 * 1048576 := by
+  decide
+
 end HelixElasticPacing
