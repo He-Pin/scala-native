@@ -344,12 +344,13 @@ private[java] class PosixThread(
       pipe(pipefd.at(0))
     }
     this.sleepInterruptEvent = !pipefd.at(1)
-    if (!thread.isInterrupted()) try {
-      val fds = stackalloc[struct_pollfd]()
-      fds.fd = !pipefd.at(0)
-      fds.events = POLLIN.toShort
+    // Check after publishing the event, so that no interrupt is missed
+    try
+      if (!thread.isInterrupted()) {
+        val fds = stackalloc[struct_pollfd]()
+        fds.fd = !pipefd.at(0)
+        fds.events = POLLIN.toShort
 
-      try
         withState(State.ParkedWaitingTimed) {
           var remaining = nanos
           while (remaining > 0) {
@@ -360,8 +361,9 @@ private[java] class PosixThread(
             remaining = deadline - System.nanoTime()
           }
         }
-      finally this.sleepInterruptEvent = UnsetEvent
-    } finally {
+      }
+    finally {
+      this.sleepInterruptEvent = UnsetEvent
       close(!pipefd.at(0))
       close(!pipefd.at(1))
     }
