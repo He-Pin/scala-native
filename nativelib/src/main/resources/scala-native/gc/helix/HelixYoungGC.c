@@ -514,9 +514,9 @@ static inline INLINE void youngCleanSnapshotCard(HelixHeap *heap, size_t c) {
 // which youngVisitHeapTarget can then still handle from the start. Needs the
 // copier stripe held, so that no abort completes before the object is
 // forwarded. That is only so with threads.
-static inline INLINE bool youngVisitEasyTarget(HelixHeap *heap,
-                                               const HelixYoungEdge *e,
-                                               YoungSlotCtx *ctx) {
+static inline bool youngVisitEasyTarget(HelixHeap *heap,
+                                        const HelixYoungEdge *e,
+                                        YoungSlotCtx *ctx) {
     const uintptr_t val = e->val;
     if (UNLIKELY((val & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U ||
                  ctx->youngPlabs == NULL || ctx->youngStack == NULL ||
@@ -675,9 +675,9 @@ static NOINLINE void youngEvacuateOldestEdge(HelixHeap *heap,
     }
 }
 
-static inline INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
-                                                bool isWide, uintptr_t val,
-                                                YoungSlotCtx *ctx) {
+static inline void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
+                                         bool isWide, uintptr_t val,
+                                         YoungSlotCtx *ctx) {
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
 
@@ -712,9 +712,8 @@ static inline INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
     youngVisitHeapTarget(heap, slot, isWide, val, targetRegionId, cset, ctx);
 }
 
-static inline INLINE void youngVisitSlot(HelixHeap *heap, void *slot,
-                                         bool isWide, Object *owner,
-                                         void *rawCtx) {
+static inline void youngVisitSlot(HelixHeap *heap, void *slot, bool isWide,
+                                  Object *owner, void *rawCtx) {
     (void)owner;
     YoungSlotCtx *ctx = (YoungSlotCtx *)rawCtx;
     uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
@@ -723,11 +722,11 @@ static inline INLINE void youngVisitSlot(HelixHeap *heap, void *slot,
 
 // 16-slot (64B cache-line) NEON/AVX2 FilterNil -> `ptrBuf[64]` array scanner
 // for Young GC Step 2 large/bisected `Object[]` evacuation.
-static inline INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
-                                               size_t startIdx, size_t endIdx,
-                                               YoungSlotCtx *sctx,
-                                               HelixLocalStack *local,
-                                               bool isParallel) {
+static NOINLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
+                                          size_t startIdx, size_t endIdx,
+                                          YoungSlotCtx *sctx,
+                                          HelixLocalStack *local,
+                                          bool isParallel) {
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
     _Atomic(uint32_t) *elems = (_Atomic(uint32_t) *)(ah + 1);
     const uintptr_t heapDecodeBase = scalanative_GC_helix_heap_decode_base;

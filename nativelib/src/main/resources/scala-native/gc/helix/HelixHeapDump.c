@@ -147,12 +147,26 @@ typedef struct HprofFieldDesc {
     bool isWide;
 } HprofFieldDesc;
 
-static uint8_t s_hprofSegBuf[HPROF_SEG_BUF_CAP];
-static uint8_t s_hprofStreamChunk[HPROF_STREAM_CHUNK_BYTES];
-static HprofClassEntry s_hprofStaticClasses[HPROF_STATIC_CLASS_CAP];
-static HprofFieldUtf8Entry s_hprofFieldUtf8[HPROF_FIELD_UTF8_CAP];
-static uintptr_t s_hprofRootDedup[HPROF_ROOT_DEDUP_CAP];
-static HprofFieldDesc s_hprofOwnFields[HPROF_MAX_OWN_FIELDS];
+// On-demand HPROF scratch buffers allocated via `HelixFootprint_Calloc` right
+// before acquiring STW in `hprofWriteBody` and released immediately after STW,
+// keeping process `.bss` free of ~300 KiB of dormant heap-dump tables when no
+// dump is triggered.
+typedef struct HprofScratch {
+    uint8_t segBuf[HPROF_SEG_BUF_CAP];
+    uint8_t streamChunk[HPROF_STREAM_CHUNK_BYTES];
+    HprofClassEntry staticClasses[HPROF_STATIC_CLASS_CAP];
+    HprofFieldUtf8Entry fieldUtf8[HPROF_FIELD_UTF8_CAP];
+    uintptr_t rootDedup[HPROF_ROOT_DEDUP_CAP];
+    HprofFieldDesc ownFields[HPROF_MAX_OWN_FIELDS];
+} HprofScratch;
+
+static HprofScratch *s_hprofScratch = NULL;
+#define s_hprofSegBuf (s_hprofScratch->segBuf)
+#define s_hprofStreamChunk (s_hprofScratch->streamChunk)
+#define s_hprofStaticClasses (s_hprofScratch->staticClasses)
+#define s_hprofFieldUtf8 (s_hprofScratch->fieldUtf8)
+#define s_hprofRootDedup (s_hprofScratch->rootDedup)
+#define s_hprofOwnFields (s_hprofScratch->ownFields)
 
 // =============================================================================
 // Big-Endian Wire Writer & Buffered Segment Streamer
@@ -1777,8 +1791,9 @@ static bool hprofEmitObjectCb(Object *obj, uintptr_t header, uint32_t rIdx,
 // Strictly executed while holding `gcCycleLock` + full STW (all mutators
 // paused at a safepoint), so plain payload copies, `FindObjectContainingSTW`,
 // and static BSS scratch buffers are single-threaded and race-free.
-static bool hprofStreamUnderSTW(HelixHeap *heap, HprofSink sink,
-                                uint32_t flags) {
+static bool hprofStreamUnderSTW(HelixHeap *heap, HprofSink sink, uint32_t flags,
+                                HprofScratch *scratch) {
+    s_hprofScratch = scratch;
     // Retire all mutator TLABs so r->top & allocBitmap anchors reflect every
     // recently bump-allocated object cleanly without mutating bitmapState.
     HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
@@ -1788,8 +1803,8 @@ static bool hprofStreamUnderSTW(HelixHeap *heap, HprofSink sink,
         atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire) &&
         HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL;
 
-    memset(s_hprofStaticClasses, 0, sizeof(s_hprofStaticClasses));
-    memset(s_hprofFieldUtf8, 0, sizeof(s_hprofFieldUtf8));
+    memset(s_hprofStaticClasses, 0, sizeof(scratch->staticClasses));
+    memset(s_hprofFieldUtf8, 0, sizeof(scratch->fieldUtf8));
 
     HprofWriter w;
     memset(&w, 0, sizeof(w));
@@ -1985,18 +2000,26 @@ static bool hprofStreamUnderSTW(HelixHeap *heap, HprofSink sink,
                             w.classCap * sizeof(HprofClassEntry));
         w.classes = NULL;
     }
+    s_hprofScratch = NULL;
     return !w.failed;
 }
 
 static bool hprofWriteBody(HelixHeap *heap, const char *path, uint32_t flags,
                            bool callerManaged) {
-    // Open output file OUTSIDE gcCycleLock / STW so slow filesystem open never
-    // blocks concurrent safepoints.
+    // Allocate scratch buffers and open output file OUTSIDE gcCycleLock / STW
+    // so slow I/O or allocator calls never block concurrent safepoints.
+    HprofScratch *scratch = (HprofScratch *)HelixFootprint_Calloc(
+        HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, 1U, sizeof(HprofScratch));
+    if (scratch == NULL) {
+        return false;
+    }
     HprofSink sink;
     bool switchedOpen = helix_enterUnmanagedForGcWork(callerManaged);
     bool opened = hprofSinkOpen(&sink, path);
     helix_leaveUnmanagedForGcWork(switchedOpen);
     if (!opened) {
+        HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, scratch,
+                            sizeof(HprofScratch));
         return false;
     }
 
@@ -2017,12 +2040,15 @@ static bool hprofWriteBody(HelixHeap *heap, const char *path, uint32_t flags,
     helix_waitYoungGcIdle(heap, callerManaged);
 
     HelixSynchronizer_AcquireBlocking(callerManaged);
-    bool dumpOk = hprofStreamUnderSTW(heap, sink, flags);
+    bool dumpOk = hprofStreamUnderSTW(heap, sink, flags, scratch);
     HelixSynchronizer_Release(callerManaged);
 
     atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_release);
     mutex_unlock(&heap->gcCycleLock);
     HelixHeap_NotifyGcProgress(heap);
+
+    HelixFootprint_Free(HELIX_FOOTPRINT_DIAGNOSTIC_BUFFERS, scratch,
+                        sizeof(HprofScratch));
 
     // Close outside STW and gcCycleLock; remove truncated file on failure.
     bool switchedClose = helix_enterUnmanagedForGcWork(callerManaged);

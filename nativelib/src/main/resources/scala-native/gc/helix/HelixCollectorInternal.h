@@ -391,7 +391,7 @@ typedef enum HelixSlotVisitMode {
 // Precondition: `h` is a non-zero, non-forwarded object header word already
 // acquire-loaded from `obj` (eliminating a duplicate acquire load + forwarding
 // check when callers already decoded `obj`'s size or RTTI flags).
-static inline INLINE void visitObjectPreciseSlotsRangeWithHeader(
+static inline void visitObjectPreciseSlotsRangeWithHeader(
     HelixHeap *heap, Object *obj, uintptr_t h, uintptr_t rangeStart,
     uintptr_t rangeEnd, bool includeSoftReferent, HelixSlotVisitMode mode,
     HelixSlotVisitor visitor, void *ctx) {
@@ -626,7 +626,7 @@ static inline INLINE void visitObjectPreciseSlotsRangeWithHeader(
     }
 }
 
-static inline INLINE void
+static inline void
 visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
                              uintptr_t rangeEnd, bool includeSoftReferent,
                              HelixSlotVisitMode mode, HelixSlotVisitor visitor,
@@ -639,10 +639,10 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
                                            ctx);
 }
 
-static inline INLINE void visitObjectPreciseSlots(HelixHeap *heap, Object *obj,
-                                                  bool includeSoftReferent,
-                                                  HelixSlotVisitor visitor,
-                                                  void *ctx) {
+static inline void visitObjectPreciseSlots(HelixHeap *heap, Object *obj,
+                                           bool includeSoftReferent,
+                                           HelixSlotVisitor visitor,
+                                           void *ctx) {
     visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoftReferent,
                                  HELIX_VISIT_STRONG, visitor, ctx);
 }
@@ -667,7 +667,7 @@ HELIX_INTERNAL void helix_scanYoungRangePreciseSlots(
 // card's relative byte interval [loOff, hiOff) onto the canonical Old To-Space
 // copy `copy` and dirty `copy`'s own card on surviving Young refs (covers both
 // normal objects and cross-card reference arrays without leaking stale refs).
-static inline INLINE void
+static inline NOINLINE void
 visitCardObjectInOldCSetForYoung(HelixHeap *heap, Object *srcObj,
                                  uintptr_t cardStart, uintptr_t cardEnd,
                                  bool checkOverlap, bool includeSoftReferent,
@@ -728,7 +728,7 @@ visitCardObjectInOldCSetForYoung(HelixHeap *heap, Object *srcObj,
 // invoking `visitor` on all precise reference slots falling inside that card.
 // When `scanLimit != 0`, stop scanning at `scanLimit` (e.g. snapshotted `tams`
 // for concurrent Phase 3/4b scanning so active mutator TLABs are never read).
-static inline INLINE void
+static inline void
 scanCardPreciseSlotsEx(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
                        bool includeSoftReferent, HelixSlotVisitMode mode,
                        bool oldLiveValid, HelixSlotVisitor visitor, void *ctx) {
@@ -878,10 +878,11 @@ scanCardPreciseSlotsEx(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
     }
 }
 
-static inline INLINE void
-scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
-                     bool includeSoftReferent, HelixSlotVisitMode mode,
-                     HelixSlotVisitor visitor, void *ctx) {
+static inline void scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx,
+                                        uintptr_t scanLimit,
+                                        bool includeSoftReferent,
+                                        HelixSlotVisitMode mode,
+                                        HelixSlotVisitor visitor, void *ctx) {
     bool oldLiveValid =
         atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire);
     scanCardPreciseSlotsEx(heap, cardIdx, scanLimit, includeSoftReferent, mode,
