@@ -611,6 +611,12 @@ typedef struct HelixHeap {
     // the current Old Phase 1 Mark cycle (reset at Init-Old-Mark STW; consumed
     // by `OLD_BUILD_RSET` thread sizing and initial claim throttling).
     atomic_uint_fast64_t crdtOverflowCards;
+    // Per-Old-GC Phase 3 `OLD_BUILD_RSET` card-bucket accumulators flushed once
+    // per worker on phase exit for opt-in `GC_STATS_FILE` / `GC_HELIX_DIAG_*`
+    // telemetry (zero hot-path overhead when stats/diag are disabled).
+    atomic_uint_fast64_t lastOldCrdtActiveCards;
+    atomic_uint_fast64_t lastOldCrdt12Cards;
+    atomic_uint_fast64_t lastOldCrdtOverflowCards;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated region pool, free list & emergency OOM reserve

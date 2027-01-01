@@ -523,20 +523,25 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
         return;
     }
 
-    // Per-group live-byte cap on >= 2 GiB heaps (HELIX_OLD_GROUP_MAX_LIVE_BYTES
-    // = 256 MiB): strictly enforced on EVERY group (0..maxGroups-1) so no final
-    // group can ever absorb multi-GiB live tails and breach < 1 ms STW; if
-    // total fragmented live data exceeds maxGroups * 256 MiB (8 GiB), the
-    // sparsest, highest-reclaim-yield regions are compacted in this cycle and
-    // remaining denser regions wait cleanly for the next Old GC cycle.
-    // Forward progress is always guaranteed when `group->count == 0` even if a
-    // single region exceeds `groupLiveCap`.
+    // Continuous per-group live-byte cap (12.5% of heap, floored at
+    // `regionSize` and capped at `HELIX_OLD_GROUP_MAX_LIVE_BYTES` = 256 MiB,
+    // exact continuity at 2 GiB): strictly enforced on EVERY group
+    // (0..maxGroups-1) when `maxGroups >= 4` so bimodal sparse+dense heaps on
+    // both `< 2 GiB` and `>= 2 GiB` heaps can never absorb ~30% of heap live
+    // data into a single subsequent group after a sparse Group 0, while
+    // preserving tight-heap hand-over-hand snowballing and existing `>= 2 GiB`
+    // behavior. Forward progress is always guaranteed when `group->count == 0`
+    // even if a single region exceeds `groupLiveCap`.
     const uint64_t totalHeapBytes =
         (uint64_t)regionCount * (uint64_t)regionSize;
-    const size_t groupLiveCap =
-        (totalHeapBytes >= (2ULL << 30) && maxGroups >= 4U)
-            ? HELIX_OLD_GROUP_MAX_LIVE_BYTES
-            : SIZE_MAX;
+    uint64_t propCap = totalHeapBytes >> 3;
+    if (propCap < (uint64_t)regionSize) {
+        propCap = (uint64_t)regionSize;
+    }
+    if (propCap > (uint64_t)HELIX_OLD_GROUP_MAX_LIVE_BYTES) {
+        propCap = (uint64_t)HELIX_OLD_GROUP_MAX_LIVE_BYTES;
+    }
+    const size_t groupLiveCap = (maxGroups >= 4U) ? (size_t)propCap : SIZE_MAX;
 
     // Lines 10-37: Partition tracked regions into collection groups.
     uint32_t cursor = 0;

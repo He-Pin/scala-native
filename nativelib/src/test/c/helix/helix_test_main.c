@@ -480,6 +480,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_uncompacted_pinned_eden_surv_and_immutable_raw_ptr_cache},
     {"verify_policy", "test_promotion_clean_cards_and_parallel_f2a_prune",
      test_promotion_clean_cards_and_parallel_f2a_prune},
+    {"verify_policy", "test_weakref_young_eager_rescue_dedup_and_verify",
+     test_weakref_young_eager_rescue_dedup_and_verify},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},
