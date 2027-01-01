@@ -1696,8 +1696,12 @@ int main(void) {
     // [1..HELIX_MAX_PROMOTION_AGE]`: persistently pinned `YOUNG_LEAF` MUST
     // tenure within <= leafPromoAge + 2 cycles.
     uint8_t boundedLeafPromo = nondet_uint8();
+#ifdef __CPROVER__
     __CPROVER_assume(boundedLeafPromo >= 1U &&
                      boundedLeafPromo <= (uint8_t)HELIX_MAX_PROMOTION_AGE);
+#else
+    boundedLeafPromo = (uint8_t)HELIX_MAX_PROMOTION_AGE;
+#endif
     bool leafTenuredNormal = false;
     bool leafTenuredGrace = false;
     for (uint8_t a = 0U; a <= (uint8_t)(boundedLeafPromo + 1U); a++) {

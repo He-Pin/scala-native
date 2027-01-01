@@ -132,7 +132,12 @@ void helix_workerOldWeakProc(HelixHeap *heap) {
                         HelixHeap_RegionIndex(heap, (uintptr_t)refSlot);
                     uint32_t dstRegion =
                         HelixHeap_RegionIndex(heap, (uintptr_t)target);
-                    if (srcRegion != dstRegion &&
+                    HelixRegionState srcSt =
+                        (HelixRegionState)atomic_load_explicit(
+                            &heap->regions[srcRegion].state,
+                            memory_order_acquire);
+                    if (srcRegion != dstRegion && srcSt != HELIX_REGION_YOUNG &&
+                        srcSt != HELIX_REGION_YOUNG_SURVIVOR &&
                         (HelixRegionState)atomic_load_explicit(
                             &heap->regions[dstRegion].state,
                             memory_order_acquire) == HELIX_REGION_OLD) {
@@ -3209,6 +3214,12 @@ final_mark_in_stw:;
                                               alignedRsetCards);
             }
         }
+        atomic_store_explicit(&heap->lastOldCrdtActiveCards, 0ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->lastOldCrdt12Cards, 0ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->lastOldCrdtOverflowCards, 0ULL,
+                              memory_order_relaxed);
         HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_BUILD_RSET, rsetCards,
                                   false);
         uint64_t crdtEndNs = Time_current_nanos();
@@ -3216,6 +3227,34 @@ final_mark_in_stw:;
             crdtEndNs >= crdtStartNs ? (crdtEndNs - crdtStartNs) : 0ULL;
         HelixSynchronizer_RecordConcurrentPhase("old_crdt", crdtStartNs,
                                                 crdtDurNs, crdtDurNs);
+        uint64_t crdtActive = atomic_load_explicit(
+            &heap->lastOldCrdtActiveCards, memory_order_relaxed);
+        uint64_t crdt12 = atomic_load_explicit(&heap->lastOldCrdt12Cards,
+                                               memory_order_relaxed);
+        uint64_t crdtOvf = atomic_load_explicit(&heap->lastOldCrdtOverflowCards,
+                                                memory_order_relaxed);
+        HelixSynchronizer_RecordCrdtStats(crdtStartNs, crdtActive, crdt12,
+                                          crdtOvf);
+        if (UNLIKELY(heap->diagYcAll ||
+                     (diagThreshOld > 0ULL && crdtDurNs >= diagThreshOld))) {
+            uint64_t crdtZero = (crdtActive >= crdt12 + crdtOvf)
+                                    ? (crdtActive - crdt12 - crdtOvf)
+                                    : 0ULL;
+            uint64_t crdtDirty = crdt12 + crdtOvf;
+            double ovfPct = crdtDirty > 0ULL
+                                ? (100.0 * (double)crdtOvf / (double)crdtDirty)
+                                : 0.0;
+            double le2Pct = crdtDirty > 0ULL
+                                ? (100.0 * (double)crdt12 / (double)crdtDirty)
+                                : 100.0;
+            fprintf(stderr,
+                    "[HELIX_DIAG_CRDT] cards=%llu zero=%llu c1_2=%llu "
+                    "ovf=%llu ovf_rate=%.2f%% le2=%.2f%% build_rset_ms=%.3f\n",
+                    (unsigned long long)crdtActive,
+                    (unsigned long long)crdtZero, (unsigned long long)crdt12,
+                    (unsigned long long)crdtOvf, ovfPct, le2Pct,
+                    (double)crdtDurNs / 1e6);
+        }
         helix_leaveUnmanagedForGcWork(swRSet);
         helix_servicePendingYoungDuringOld(heap, callerIsMutator);
 

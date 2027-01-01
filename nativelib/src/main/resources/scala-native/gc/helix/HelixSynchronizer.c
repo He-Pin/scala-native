@@ -643,6 +643,25 @@ void HelixSynchronizer_RecordSatbFallback(uint64_t startNs, uint64_t unacked,
     helix_mutex_unlock(&helixStwStatsIoLock);
 }
 
+void HelixSynchronizer_RecordCrdtStats(uint64_t startNs, uint64_t activeCards,
+                                       uint64_t crdt12Cards,
+                                       uint64_t overflowCards) {
+    if (LIKELY(!atomic_load_explicit(&helixStwStatsEnabled,
+                                     memory_order_acquire))) {
+        return;
+    }
+    helix_mutex_lock(&helixStwStatsIoLock);
+    if (helixStwStatsFile != NULL) {
+        fprintf(helixStwStatsFile,
+                "crdt_stats,old_build_rset,%llu,%llu,%llu,%llu\n",
+                (unsigned long long)startNs, (unsigned long long)activeCards,
+                (unsigned long long)crdt12Cards,
+                (unsigned long long)overflowCards);
+        fflush(helixStwStatsFile);
+    }
+    helix_mutex_unlock(&helixStwStatsIoLock);
+}
+
 static void helixStwStatsWriteSummaryLocked(FILE *f)
     HELIX_REQUIRES(helixStwStatsIoLock) {
     if (f == NULL || !helixHeap.initialized) {

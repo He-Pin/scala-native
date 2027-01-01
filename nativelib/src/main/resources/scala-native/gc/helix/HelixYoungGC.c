@@ -3047,6 +3047,11 @@ finish_assist_batch:
 static inline void
 helix_tenurePinnedYoungRegionInPlaceSTW(HelixHeap *heap, uint32_t regionId,
                                         HelixRegion *r, HelixRegionState st) {
+    // In-place Young->OLD tenuring is strictly forbidden while an Old GC cycle
+    // is active (`HelixOldMark.c` skips CRDT writes for Young source regions
+    // relying on this invariant so surviving Young regions remain scanned in
+    // Phase 4.3 rather than turning into un-CRDT'd Old regions).
+    assert(!atomic_load_explicit(&heap->oldGcActive, memory_order_acquire));
     // Clear Young cycle pin immediately before tenuring to OLD (which clears
     // this region from youngRegionBitmap).
     // CRITICAL: Preserve any existing `r->tams > base` from a prior Full-STW or
@@ -3777,6 +3782,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         &heap->youngPinnedRootOverflow, memory_order_relaxed);
                     bool canExactTraceNonLeaf =
                         canYoungPinProbe &&
+                        (availFreeNow > 0U || growableR > 0U) &&
                         heap->youngPinnedRootWords != NULL && !rootOverflow &&
                         !isLeafReg && !isRawPtrReg && !cachedVtPin &&
                         permPins == 0U && transPins == 0U && hasCycPin;
@@ -4038,7 +4044,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     }
 
     if (csetCount == 0U && youngPinnedProbeCount == 0U &&
-        youngEagerLeafProbeCount == 0U) {
+        youngPinnedTraceCount == 0U && youngEagerLeafProbeCount == 0U) {
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
         HelixPreciseRootList_Destroy(&preciseYoungRoots);
 #endif
@@ -4071,7 +4077,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 }
             }
         }
-        // Nothing eligible to evacuate in Young.
+        // Nothing eligible to evacuate or exact-trace in Young.
+        assert(youngPinnedTraceCount == 0U);
         atomic_fetch_add_explicit(&heap->consecutiveYoungSkips, 1U,
                                   memory_order_relaxed);
         atomic_store_explicit(&heap->activeYoungToSpaceReserve, 0U,
@@ -4084,54 +4091,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 bits &= bits - 1ULL;
                 if (i >= committed)
                     break;
-                HelixRegion *sr = &heap->regions[i];
-                if (UNLIKELY(youngPinnedTraceCount > 0U &&
-                             HelixHeap_IsYoungPinnedCSet(atomic_load_explicit(
-                                 (_Atomic(uint8_t) *)&heap->csetTable[i],
-                                 memory_order_relaxed)))) {
-                    (void)atomic_exchange_explicit(
-                        (_Atomic(uint8_t) *)&heap->csetTable[i],
-                        HELIX_CSET_NONE, memory_order_seq_cst);
-                    bool wasTenuring = HelixRegion_HasFlag(
-                        sr, HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
-                    HelixRegion_ClearFlag(sr,
-                                          HELIX_REGION_FLAG_YOUNG_PIN_TENURING);
-                    uint8_t curAge =
-                        atomic_load_explicit(&sr->age, memory_order_relaxed);
-                    uint8_t nextAge =
-                        curAge < 255U ? (uint8_t)(curAge + 1U) : 255U;
-                    atomic_store_explicit(&sr->age, nextAge,
-                                          memory_order_relaxed);
-                    HelixRegionState sst =
-                        (HelixRegionState)atomic_load_explicit(
-                            &sr->state, memory_order_relaxed);
-                    if (wasTenuring && !oldActive) {
-                        helix_tenurePinnedYoungRegionInPlaceSTW(heap, i, sr,
-                                                                sst);
-                        uintptr_t sBase = HelixRegion_Base(
-                            heap->heapBase, heap->regionShift, i);
-                        size_t sUsedBytes = HelixRegion_UsedBytes(
-                            sr, heap->heapBase, heap->regionShift);
-                        size_t sStartCard = HelixHeap_CardIndex(heap, sBase);
-                        size_t sUsedCards =
-                            (sUsedBytes + HELIX_CARD_SIZE - 1U) >>
-                            HELIX_CARD_SHIFT;
-                        if (sUsedCards > 0U) {
-                            memset(&heap->cardTable[sStartCard],
-                                   HELIX_CARD_DIRTY, sUsedCards);
-                        }
-                    } else {
-                        if (sst == HELIX_REGION_YOUNG) {
-                            HelixRegion_SetFlag(
-                                sr, HELIX_REGION_FLAG_UNCOMPACTED_SURV);
-                            atomic_store_explicit(&sr->state,
-                                                  HELIX_REGION_YOUNG_SURVIVOR,
-                                                  memory_order_release);
-                        }
-                        remainingPinnedYoung++;
-                    }
-                }
-                HelixRegion_ClearCyclePinMask(sr, HELIX_CYCLE_PIN_YOUNG);
+                HelixRegion_ClearCyclePinMask(&heap->regions[i],
+                                              HELIX_CYCLE_PIN_YOUNG);
             }
         }
         // Clear work queues STRICTLY AFTER disarming `csetTable` (`seq_cst`) so
@@ -4298,7 +4259,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 snapshotCards <= ((size_t)1024U << 10);
             if (tryMicroStw) {
                 heap->youngCardLimit = snapshotCards;
-                heap->youngEvacWorkUnits = csetCount + pinnedYoungCount;
+                heap->youngEvacWorkUnits =
+                    csetCount + pinnedYoungCount + youngEagerLeafProbeCount;
                 atomic_store_explicit(&heap->youngPinnedRootCursor, 0U,
                                       memory_order_release);
                 atomic_store_explicit(&heap->youngCardCursor, 0,
@@ -4425,8 +4387,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         }
         HelixAssist_OpenYoung(heap);
         HelixHeap_RunYoungEvacTaskEx(heap, snapshotCards, csetCount,
-                                     pinnedYoungCount, stwPreEvacRan,
-                                     stwPreScannedCards);
+                                     pinnedYoungCount +
+                                         youngEagerLeafProbeCount,
+                                     stwPreEvacRan, stwPreScannedCards);
         HelixAssist_CloseYoung(heap);
         // Drain any residual chunks re-queued by concurrent mutator assist /
         // LVB array handoffs OUTSIDE STW after `youngAssistOpen` closes so
@@ -4699,7 +4662,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         // it before a weak worker updates the referent, and queue the copy
         // after the workers have left. Its referent still points into a region
         // that is freed below.
-        helix_workerYoungWeakProc(heap);
+        if (UNLIKELY(!HelixWorkQueue_IsEmpty(&heap->youngWeakRefQueue))) {
+            helix_workerYoungWeakProc(heap);
+        }
         if (coRunningOldMark) {
             HelixBarrier_FlushAllMutatorSatb(heap);
             updateAndPruneOldMarkQueuesForYoungCSetSTW(heap);
@@ -4769,6 +4734,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             }
             helix_rescueExplicitYoungRegionsAndFixpointSTW(
                 heap, nlEntries, nlCount, committedEnd);
+            if (UNLIKELY(!HelixWorkQueue_IsEmpty(&heap->youngWeakRefQueue))) {
+                helix_workerYoungWeakProc(heap);
+            }
         }
         const bool hasOldLiveBm =
             HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL;
@@ -4900,6 +4868,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                               memory_order_release);
     }
 
+    assert(HelixWorkQueue_IsEmpty(&heap->youngWeakRefQueue));
     HelixVerify_CheckSTW(heap, HELIX_VERIFY_FINISH_YOUNG, HELIX_CSET_YOUNG,
                          HELIX_CYCLE_PIN_YOUNG);
 

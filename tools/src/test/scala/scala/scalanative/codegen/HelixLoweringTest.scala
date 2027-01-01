@@ -13646,6 +13646,15 @@ class HelixLoweringTest extends CodeGenSpec {
         )
         val sLow = findDefn(loweredDefns, _.name == sOrig.name)
         HelixBarrierVerifier.verify(sLow, sOrig.insts, sLow.insts)
+        val sLowHotBlocks = AllocationFastPath.computeHotLoopBlocks(
+          sLow,
+          nir.ControlFlow.Graph(sLow.insts)
+        )
+        assertEquals(
+          s"simpleLazy (${sLow.name.show}) lowered IR must also strip outer CAS/wait retry loop",
+          0,
+          sLowHotBlocks.size
+        )
         val sColdHelpers = sLow.insts.count {
           case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _)
               if g == HelixBarriers.GCHelixLoadRefCompressedColdName ||
@@ -13669,6 +13678,178 @@ class HelixLoweringTest extends CodeGenSpec {
         )
         val lLow = findDefn(loweredDefns, _.name == lOrig.name)
         HelixBarrierVerifier.verify(lLow, lOrig.insts, lLow.insts)
+        // Regression guard for post-lowering AbstractCodeGen: HelixLowering
+        // lowers ordinary reference loads/stores to `MemoryOrder.Unordered` and
+        // may emit `scalanative_GC_helix_load_ref_compressed_cold`, neither of
+        // which may cause `computeHotLoopBlocks` to strip the nested user loop.
+        val lLowHotBlocks = AllocationFastPath.computeHotLoopBlocks(
+          lLow,
+          nir.ControlFlow.Graph(lLow.insts)
+        )
+        assertTrue(
+          s"loopingLazy (${lLow.name.show}) lowered IR must preserve its nested user compute loop as hot (got ${lLowHotBlocks.size})",
+          lLowHotBlocks.nonEmpty
+        )
+      }
+
+      // 4. Direct synthetic regression tests for `AllocationFastPath.computeHotLoopBlocks`:
+      //    (a) a retry loop containing only singular `scalanative_lazyval_wait`
+      //        must be stripped;
+      //    (b) an inner user loop with `MemoryOrder.Unordered` ref load/store or
+      //        `scalanative_GC_helix_load_ref_compressed_cold` must stay hot.
+      {
+        implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+        implicit val scopeId: nir.ScopeId = nir.ScopeId.TopLevel
+        val fresh = nir.Fresh()
+        val lzyName = nir.Global.Member(
+          nir.Global.Top("SyntheticLazy"),
+          nir.Sig.Method("foo$lzyINIT1", Seq(nir.Type.Ptr, nir.Type.Int))
+        )
+        val entryId = fresh()
+        val retryHdr = fresh()
+        val userHdr = fresh()
+        val exitId = fresh()
+        val pSlot = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val cond1 = nir.Val.Local(fresh(), nir.Type.Bool)
+        val cond2 = nir.Val.Local(fresh(), nir.Type.Bool)
+        val waitFn = nir.Val.Global(
+          nir.Global.Member(
+            nir.Global.Top("__extern"),
+            nir.Sig.Extern("scalanative_lazyval_wait")
+          ),
+          nir.Type.Ptr
+        )
+        val coldLoadFn = nir.Val.Global(
+          HelixBarriers.GCHelixLoadRefCompressedColdName,
+          nir.Type.Ptr
+        )
+        val waitOnlyInsts = Seq(
+          nir.Inst.Label(entryId, Seq(pSlot)),
+          nir.Inst.Jump(nir.Next.Label(retryHdr, Nil)),
+          nir.Inst.Label(retryHdr, Nil),
+          nir.Inst.Let(
+            fresh(),
+            nir.Op.Call(
+              nir.Type.Function(Seq(nir.Type.Int, nir.Type.Int), nir.Type.Unit),
+              waitFn,
+              Seq(nir.Val.Int(0), nir.Val.Int(0))
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            cond1.id,
+            nir.Op
+              .Comp(nir.Comp.Ieq, nir.Type.Int, nir.Val.Int(0), nir.Val.Int(0)),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            cond1,
+            nir.Next.Label(retryHdr, Nil),
+            nir.Next.Label(exitId, Nil)
+          ),
+          nir.Inst.Label(exitId, Nil),
+          nir.Inst.Ret(nir.Val.Int(1))
+        )
+        val waitOnlyDefn = nir.Defn.Define(
+          nir.Attrs.None,
+          lzyName,
+          nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Int),
+          waitOnlyInsts
+        )
+        assertEquals(
+          "Outer loop calling singular scalanative_lazyval_wait must be stripped",
+          0,
+          AllocationFastPath
+            .computeHotLoopBlocks(
+              waitOnlyDefn,
+              nir.ControlFlow.Graph(waitOnlyInsts)
+            )
+            .size
+        )
+
+        val userUnorderedInsts = Seq(
+          nir.Inst.Label(entryId, Seq(pSlot)),
+          nir.Inst.Jump(nir.Next.Label(retryHdr, Nil)),
+          nir.Inst.Label(retryHdr, Nil),
+          nir.Inst.Let(
+            fresh(),
+            nir.Op.Call(
+              nir.Type.Function(Seq(nir.Type.Int, nir.Type.Int), nir.Type.Unit),
+              waitFn,
+              Seq(nir.Val.Int(0), nir.Val.Int(0))
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            cond1.id,
+            nir.Op
+              .Comp(nir.Comp.Ieq, nir.Type.Int, nir.Val.Int(0), nir.Val.Int(0)),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            cond1,
+            nir.Next.Label(retryHdr, Nil),
+            nir.Next.Label(userHdr, Nil)
+          ),
+          nir.Inst.Label(userHdr, Nil),
+          nir.Inst.Let(
+            fresh(),
+            nir.Op.Load(
+              nir.Type.Int,
+              pSlot,
+              Some(nir.MemoryOrder.Unordered)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fresh(),
+            nir.Op.Store(
+              nir.Type.Int,
+              pSlot,
+              nir.Val.Int(0),
+              Some(nir.MemoryOrder.Unordered)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fresh(),
+            nir.Op.Call(
+              nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr),
+              coldLoadFn,
+              Seq(pSlot)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            cond2.id,
+            nir.Op
+              .Comp(nir.Comp.Ieq, nir.Type.Int, nir.Val.Int(0), nir.Val.Int(0)),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            cond2,
+            nir.Next.Label(userHdr, Nil),
+            nir.Next.Label(exitId, Nil)
+          ),
+          nir.Inst.Label(exitId, Nil),
+          nir.Inst.Ret(nir.Val.Int(2))
+        )
+        val userUnorderedDefn = nir.Defn.Define(
+          nir.Attrs.None,
+          lzyName,
+          nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Int),
+          userUnorderedInsts
+        )
+        val remainingHot = AllocationFastPath.computeHotLoopBlocks(
+          userUnorderedDefn,
+          nir.ControlFlow.Graph(userUnorderedInsts)
+        )
+        assertTrue(
+          "Nested user loop with MemoryOrder.Unordered load and cold compressed load helper must remain hot",
+          remainingHot.exists(_.id == userHdr) && !remainingHot.exists(
+            _.id == retryHdr
+          )
+        )
       }
     }
   }

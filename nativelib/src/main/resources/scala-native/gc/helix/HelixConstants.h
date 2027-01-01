@@ -344,8 +344,10 @@ _Static_assert(
 // Group-wise reclamation parameters (per-cycle group cap and occupancy ratios).
 // Up to 32 groups (per-group RSets are lazily mapped ONLY for active groups
 // 0..groupCount-1, so extra capacity costs 0 RAM unless tight/large heaps split
-// Old evacuation into finer groups). Per-group live bytes are capped at 256 MiB
-// on >= 2 GiB heaps to bound single-group evacuation time and STW tail.
+// Old evacuation into finer groups). Per-group live bytes are bounded
+// continuously at `clamp(heapBytes / 8, regionSize, 256 MiB)` (`256 MiB`
+// ceiling for >= 2 GiB heaps) to bound single-group evacuation time and STW
+// tail.
 #define HELIX_MAX_GROUPS 32
 #define HELIX_OLD_GROUP_MAX_LIVE_BYTES ((size_t)256U << 20)
 #define HELIX_DEFAULT_LIVE_THRESHOLD 0.85

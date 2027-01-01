@@ -71,7 +71,125 @@ static uint32_t nondet_uint32(void) { return 1U; }
 #define CBMC_MAX_GROUPS 4U
 
 int main(void) {
-#ifdef HELIX_CBMC_SUPER_MODEL
+#ifdef HELIX_CBMC_SUB2G_MODEL
+    // -------------------------------------------------------------------------
+    // Proof 4: Continuous Proportional Per-Group Cap on < 2 GiB Heaps
+    // Directly compiles production `HelixGrouping.c` on a 320 MiB (< 2 GiB)
+    // heap (10 x 32 MiB regions, maxGroups = 4 -> exact proportional cap
+    // `320 MiB >> 3 = 40 MiB`, strictly above `regionSize = 32 MiB` and below
+    // `256 MiB`). Verifies bit-precisely across symbolic bimodal/uniform
+    // live-byte combinations on BOTH --64 and --32 --arch i386:
+    //   1. Every multi-region group (`count > 1`) strictly satisfies
+    //      `totalLiveBytes <= 40 MiB` (zero < 2 GiB Group 1 blowout).
+    //   2. Zero duplicate region IDs, zero stale `groupId`, zero overflow/UB.
+    //   3. Gate A (`HELIX_CBMC_BROKEN_MODEL`): asserts tighter `28 MiB` bound
+    //      so CBMC emits a concrete multi-region SAT counterexample (40 > 28).
+    // -------------------------------------------------------------------------
+    const uint32_t subN = 10U;
+    const uint32_t subOldN = 6U; // 6 symbolic OLD + 4 FREE -> 320 MiB < 2 GiB
+    const size_t subRegSz = (size_t)32U << 20; // 32 MiB -> 320 MiB < 2 GiB
+    const size_t expectedPropCap = (size_t)40U << 20; // 320 MiB / 8 = 40 MiB
+    HelixRegion subRegs[10];
+    size_t subMaxSingle = 0U;
+    for (uint32_t i = 0U; i < subN; i++) {
+        subRegs[i].id = i;
+        subRegs[i].humongousSpan = 1U;
+        atomic_init(&subRegs[i].regionFlags, HELIX_REGION_FLAG_NONE);
+        atomic_init(&subRegs[i].state,
+                    (int)(i < subOldN ? HELIX_REGION_OLD : HELIX_REGION_FREE));
+        atomic_init(&subRegs[i].permanentPinCount, 0U);
+        atomic_init(&subRegs[i].transientPinCount, 0U);
+        atomic_init(&subRegs[i].cyclePinned, HELIX_CYCLE_PIN_NONE);
+        atomic_init(&subRegs[i].groupId, (int8_t)2);
+        atomic_init(&subRegs[i].tams, (uintptr_t)0x100000ULL);
+        atomic_init(&subRegs[i].top, (uintptr_t)0x100000ULL);
+        size_t live = 0U;
+        if (i < subOldN) {
+            uint32_t chunks = nondet_uint32();
+#ifdef __CPROVER__
+            __CPROVER_assume(chunks <= 6U); // 0..24 MiB (< 85% of 32 MiB)
+#else
+            chunks = (i < 2U) ? 1U : 6U;
+#endif
+            live = (size_t)chunks * ((size_t)4U << 20);
+        }
+        atomic_init(&subRegs[i].liveBytes, live);
+        if (live > subMaxSingle) {
+            subMaxSingle = live;
+        }
+    }
+    uint32_t subFreeR = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(subFreeR >= 1U && subFreeR <= 4U);
+#else
+    subFreeR = 2U;
+#endif
+    HelixGroupingInput subIn;
+    subIn.regions = subRegs;
+    subIn.regionCount = subN;
+    subIn.regionSize = subRegSz;
+    subIn.freeRegionCount = subFreeR;
+    subIn.promotionRateBytesPerSec = 0.0;
+    subIn.estimatedGcTimeSec = 0.0;
+    subIn.youngRatio = 0.25;
+    subIn.liveThreshold = 0.85;
+    subIn.maxGroups = 4U;
+    subIn.activeCopyRegionIds = NULL;
+    subIn.activeCopyRegionCount = 0U;
+    subIn.hotMutationSketch = NULL;
+
+    HelixGroupPlan subPlan;
+    HelixGroupPlan_Init(&subPlan);
+    HelixGrouping_ConstructGroups(&subIn, &subPlan);
+
+    assert(subPlan.groupCount <= 4U);
+    assert(subPlan.totalSelectedRegions <= subN);
+
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    size_t brokenSubCap = (size_t)28U << 20;
+    for (uint32_t g = 0U; g < subPlan.groupCount; g++) {
+        if (subPlan.groups[g].count > 1U) {
+            assert(subPlan.groups[g].totalLiveBytes <= brokenSubCap);
+        }
+    }
+#endif
+
+    size_t subAllowedSingle = expectedPropCap;
+    if (subMaxSingle > subAllowedSingle) {
+        subAllowedSingle = subMaxSingle;
+    }
+    bool subSeen[10];
+    for (uint32_t i = 0U; i < subN; i++) {
+        subSeen[i] = false;
+    }
+    uint32_t subSum = 0U;
+    for (uint32_t g = 0U; g < subPlan.groupCount; g++) {
+        const HelixGroup *grp = &subPlan.groups[g];
+        assert(grp->count > 0U && grp->count <= subN);
+        if (grp->count > 1U) {
+            assert(grp->totalLiveBytes <= expectedPropCap);
+        } else {
+            assert(grp->totalLiveBytes <= subAllowedSingle);
+        }
+        subSum += grp->count;
+        for (uint32_t j = 0U; j < grp->count; j++) {
+            uint32_t rId = grp->regionIds[j];
+            assert(rId < subN && !subSeen[rId]);
+            subSeen[rId] = true;
+            assert(atomic_load_explicit(&subRegs[rId].groupId,
+                                        memory_order_relaxed) == (int8_t)g);
+        }
+    }
+    assert(subSum == subPlan.totalSelectedRegions);
+    for (uint32_t i = 0U; i < subN; i++) {
+        if (!subSeen[i]) {
+            assert(atomic_load_explicit(&subRegs[i].groupId,
+                                        memory_order_relaxed) == -1);
+        }
+    }
+    HelixGroupPlan_Destroy(&subPlan);
+    return 0;
+#elif defined(HELIX_CBMC_SUPER_MODEL)
     // -------------------------------------------------------------------------
     // Proof 2: 4x Logical Medium Super-Region Atomic Grouping & Pin Closure
     // Regions [0..3] form a 4x Medium Super-Region (`SUPER_HEAD` + 3

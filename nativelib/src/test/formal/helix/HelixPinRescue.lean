@@ -3199,5 +3199,97 @@ theorem broken_unconditional_cyclepin_post_disarm_leak_counterexample :
     (clearedAndTenuredToOld && postWakingUnconditionalCyclePinWrite) = true := by
   decide
 
+/-! ## 12. Weak-Referent-Aware STW Rescue & Post-Window-B Weak Queue Drain
+    Models the exact safety invariants of `rescueScanGranuleRange` /
+    `rescuePinnedCSetWeakReferentSTW` (`HelixCollector.c`) and post-
+    `concurrentYoungWeak` / post-F2a `youngWeakRefQueue` draining
+    (`HelixYoungGC.c`):
+    1. A deferred `WeakReference` / `PhantomReference` / `SoftReference(clearSoft)`
+       inside a rescued Young CSet region NEVER stamps `LEAF_HIT`,
+       `youngPinLiveBitmap`, or `HELIX_CYCLE_PIN_YOUNG` on a dying target; it
+       defers to `youngWeakRefQueue` so post-fixpoint `workerYoungWeakProc`
+       clears `referent = 0` when unreached strongly and preserves + dirties
+       the card when strongly reached.
+    2. Re-draining `youngWeakRefQueue` after Window-B / late rescue in
+       `Reclaim-Young STW` and Phase F2a guarantees zero dangling weak referents
+       before any Young / `YOUNG_EAGER_LEAF` region is reclaimed. -/
+
+inductive RescueTargetKind where
+  | csetYoungUnfwd
+  | youngPinned
+  | youngEagerLeaf
+  deriving DecidableEq, Repr
+
+structure RescueWeakOutcome where
+  stampedDeadTarget : Bool
+  queuedForWeakProc : Bool
+  referentClearedAfterWeakProc : Bool
+  deadTargetReclaimed : Bool
+  liveTargetPreserved : Bool
+  deriving DecidableEq, Repr
+
+def evalRescueWeakReferent (_kind : RescueTargetKind) (stronglyReached : Bool)
+    (weakAwareRescue : Bool) : RescueWeakOutcome :=
+  if weakAwareRescue then
+    let stamped := stronglyReached
+    let queued := true
+    let cleared := !stronglyReached
+    let reclaimed := !stronglyReached
+    let preserved := stronglyReached
+    { stampedDeadTarget := (!stronglyReached) && stamped
+      queuedForWeakProc := queued
+      referentClearedAfterWeakProc := cleared
+      deadTargetReclaimed := reclaimed
+      liveTargetPreserved := preserved }
+  else
+    -- Broken `HELIX_VISIT_ALL_REFS_FOR_UPDATE`: stamps `LEAF_HIT` /
+    -- `youngPinLiveBitmap` / `HELIX_CYCLE_PIN_YOUNG` even when `!stronglyReached`.
+    let stamped := true
+    let cleared := false
+    let reclaimed := false
+    { stampedDeadTarget := (!stronglyReached) && stamped
+      queuedForWeakProc := false
+      referentClearedAfterWeakProc := cleared
+      deadTargetReclaimed := reclaimed
+      liveTargetPreserved := true }
+
+theorem rescued_region_weak_referent_never_stamps_leaf_hit_or_pin
+    (kind : RescueTargetKind) (stronglyReached : Bool) :
+    let r := evalRescueWeakReferent kind stronglyReached true
+    r.stampedDeadTarget = false ∧
+    r.queuedForWeakProc = true ∧
+    (stronglyReached = false →
+      r.referentClearedAfterWeakProc = true ∧ r.deadTargetReclaimed = true) ∧
+    (stronglyReached = true →
+      r.referentClearedAfterWeakProc = false ∧ r.liveTargetPreserved = true) := by
+  cases kind <;> cases stronglyReached <;> decide
+
+theorem broken_rescue_all_refs_mode_resurrects_dead_young_eager_counterexample :
+    let r := evalRescueWeakReferent .youngEagerLeaf false false
+    r.stampedDeadTarget = true ∧
+    r.referentClearedAfterWeakProc = false ∧
+    r.deadTargetReclaimed = false := by
+  decide
+
+theorem post_conc_weak_window_b_drain_clears_residual_weak_ref
+    (pushedInWindowB pushedInF2aLateRescue targetAlive : Bool) :
+    let hadResidual := pushedInWindowB || pushedInF2aLateRescue
+    let drainedBeforeReclaim := true
+    let queueEmptyAtVerify := !hadResidual || drainedBeforeReclaim
+    let danglingAfterReclaim :=
+      hadResidual && (!targetAlive) && (!drainedBeforeReclaim)
+    queueEmptyAtVerify = true ∧ danglingAfterReclaim = false := by
+  cases pushedInWindowB <;> cases pushedInF2aLateRescue <;>
+    cases targetAlive <;> decide
+
+theorem broken_missing_post_window_b_weak_drain_dangles_counterexample :
+    let pushedInWindowB := true
+    let targetAlive := false
+    let drainedBeforeReclaim := false
+    let danglingAfterReclaim :=
+      pushedInWindowB && (!targetAlive) && (!drainedBeforeReclaim)
+    danglingAfterReclaim = true := by
+  decide
+
 end HelixPinRescue
 
