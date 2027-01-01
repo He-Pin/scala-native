@@ -6331,6 +6331,9 @@ static void *test85AllocWorkerFn(void *arg) {
     Test85AllocWorkerCtx *ctx = (Test85AllocWorkerCtx *)arg;
     atomic_fetch_add_explicit(ctx->readyCount, 1U, memory_order_release);
     while (!atomic_load_explicit(ctx->startGate, memory_order_acquire)) {
+        // Poll: a pending collection blocks the threads still registering, and
+        // the gate opens only once all of them are ready.
+        scalanative_GC_yield();
         Helix_CpuPause();
     }
     for (uint32_t i = 0U; i < ctx->iters; i++) {

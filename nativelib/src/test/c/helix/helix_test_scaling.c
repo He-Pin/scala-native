@@ -3652,6 +3652,9 @@ static void *test46StallMutator(void *raw) {
     HelixMutatorThread_Init(&stackAnchor);
     atomic_fetch_add_explicit(a->readyCount, 1, memory_order_acq_rel);
     while (!atomic_load_explicit(a->goFlag, memory_order_acquire)) {
+        // Poll: a pending collection blocks the threads still registering, and
+        // the gate opens only once all of them are ready.
+        scalanative_GC_yield();
         thread_yield();
     }
     // Rapidly allocate 32 KiB byte arrays in bursts to exercise real
