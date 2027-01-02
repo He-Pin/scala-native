@@ -317,11 +317,15 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
     heap->specialObjectCount = writeIdx;
     atomic_store_explicit(&heap->specialObjectCountHint, writeIdx,
                           memory_order_relaxed);
-    HelixHeap_ShrinkSpecialObjectsLocked(heap);
+    bool needsShrink =
+        (heap->specialObjectCap > 256U &&
+         heap->specialObjectCount * 4U <= heap->specialObjectCap);
     if (mutated) {
-        // O(1) inside Final-Mark STW: lazily rebuilt outside STW via
+        // O(1) inside Final-Mark STW: lazily rebuilt & shrunk outside STW via
         // `HelixHeap_RebuildSpecialHashIfNeeded` or on next registration.
         heap->specialObjectHashSynced = SIZE_MAX;
+    }
+    if (mutated || needsShrink) {
         atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, true,
                               memory_order_release);
     }
@@ -2295,6 +2299,10 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
             }
         }
     }
+    if (UNLIKELY(atomic_load_explicit(&heap->specialPendingHead,
+                                      memory_order_acquire) != NULL)) {
+        HelixHeap_DrainPendingSpecialChunks(heap);
+    }
     size_t preGranules =
         ((size_t)preCommitted)
         << (heap->regionShift - HELIX_BITMAP_GRANULARITY_SHIFT);
@@ -3303,6 +3311,12 @@ final_mark_in_stw:;
                                   memory_order_seq_cst);
             helix_waitYoungGcIdle(heap, callerIsMutator);
             HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
+            if (UNLIKELY(atomic_load_explicit(&heap->specialPendingHead,
+                                              memory_order_acquire) != NULL)) {
+                bool swSpecIg = helix_enterUnmanagedForGcWork(callerIsMutator);
+                HelixHeap_DrainPendingSpecialChunks(heap);
+                helix_leaveUnmanagedForGcWork(swSpecIg);
+            }
 
             // 4.1 Short STW Init-Group-g
             HelixSynchronizer_AcquireBlocking(callerIsMutator);

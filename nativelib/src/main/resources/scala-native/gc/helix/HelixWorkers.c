@@ -2449,15 +2449,25 @@ static uint64_t helix_minWorkForSkewCheck(const HelixHeap *heap,
         return p * 256ULL;
     case HELIX_TASK_OLD_EVAC_GROUP:
         return p * 16ULL;
-    case HELIX_TASK_RECLAIM_REGIONS:
-        return p * 8ULL;
+    case HELIX_TASK_RECLAIM_REGIONS: {
+        // Match `helix_minBytesForSkewCheck`'s 1 GiB/worker span floor in
+        // region units (floored at 8 regions/worker) so sub-ms 2-4 MiB region
+        // metadata sweeps under cold-worker wakeup jitter never false-alarm
+        // `workIF` while `bytesIF` is 1.00.
+        uint64_t bwRegions = (1024ULL << 20) >> heap->regionShift;
+        uint64_t perWorker = bwRegions > 8ULL ? bwRegions : 8ULL;
+        return p * perWorker;
+    }
     case HELIX_TASK_STW_SCAN_ROOTS:
         return p * 32ULL;
     case HELIX_TASK_STW_TRACE_VT_STACKS:
         return p * 128ULL;
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES:
-    case HELIX_TASK_OLD_PRECLEAR_METADATA:
-        return p * 8ULL;
+    case HELIX_TASK_OLD_PRECLEAR_METADATA: {
+        uint64_t bwRegions = (512ULL << 20) >> heap->regionShift;
+        uint64_t perWorker = bwRegions > 8ULL ? bwRegions : 8ULL;
+        return p * perWorker;
+    }
     default:
         return UINT64_MAX;
     }

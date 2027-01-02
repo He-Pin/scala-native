@@ -1785,11 +1785,19 @@ uint32_t HelixHeap_IdlePrezeroWarmStep(HelixHeap *heap,
             atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
         if (LIKELY(pickedId < curCommitted)) {
             r->decayState = HELIX_REGION_DECAY_DIRTY;
-            atomic_store_explicit(&r->state, HELIX_REGION_FREE,
-                                  memory_order_release);
-            helixFreeBitmapAddLocked(heap, pickedId);
-            atomic_fetch_add_explicit(&heap->freeRegionCount, 1U,
+            if (curPos <= base) {
+                // Feed fully pre-zeroed hot DIRTY regions directly into the
+                // `PBUF_RING` supply ring when eligible so mutators waking
+                // from idle claim zeroed, hot-TLB regions lock-free.
+                HelixHeap_ReleaseFreeRegionsBatchLocked(heap, &pickedId, 1U,
+                                                        true);
+            } else {
+                atomic_store_explicit(&r->state, HELIX_REGION_FREE,
                                       memory_order_release);
+                helixFreeBitmapAddLocked(heap, pickedId);
+                atomic_fetch_add_explicit(&heap->freeRegionCount, 1U,
+                                          memory_order_release);
+            }
         }
         mutex_unlock(&heap->regionLock);
 

@@ -3320,9 +3320,48 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                  !HelixHeap_HasYoungPinProbeBitmap(heap))) {
         HelixHeap_EnsureYoungPinProbeBitmap(heap);
     }
+    // Pre-drain any pending MPSC `specialObjects` chunks concurrently OUTSIDE
+    // STW so `Init-Young` STW only flushes small per-mutator tails and reads an
+    // up-to-date `specialObjectCountHint` before sizing chasing STW workers.
+    if (UNLIKELY(atomic_load_explicit(&heap->specialPendingHead,
+                                      memory_order_acquire) != NULL)) {
+        bool swSpecPre = helix_enterUnmanagedForGcWork(callerIsMutator);
+        HelixHeap_DrainPendingSpecialChunks(heap);
+        helix_leaveUnmanagedForGcWork(swSpecPre);
+    }
     bool needVtStwBurst = atomic_load_explicit(&heap->specialObjectCountHint,
                                                memory_order_relaxed) >= 1024U;
     HelixHeap_EnsureWorkersForTask(heap, needVtStwBurst);
+
+    // If preemptible Phase 1 OldMark or OldPreclear currently holds
+    // `taskDispatchLock`, wait briefly OUTSIDE STW (typically < 30 us, capped
+    // at 2 ms) for it to exit its slice and release the worker pool so
+    // `Init-Young` STW runs full-core parallel root & special-object scanning
+    // instead of falling back to `stwW = 1` on `mutex_tryLock`.
+    if (UNLIKELY(atomic_load_explicit(&heap->oldMarkPreemptible,
+                                      memory_order_acquire) &&
+                 !atomic_load_explicit(&heap->oldMarkPauseRequested,
+                                       memory_order_acquire))) {
+        atomic_store_explicit(&heap->oldMarkPreemptRequested, true,
+                              memory_order_release);
+        uint64_t waitDeadlineNs = Time_current_nanos() + 2000000ULL;
+        for (uint32_t spin = 0U;; spin++) {
+            if (!atomic_load_explicit(&heap->oldMarkPreemptible,
+                                      memory_order_acquire) ||
+                atomic_load_explicit(&heap->oldMarkPauseRequested,
+                                     memory_order_acquire)) {
+                break;
+            }
+            if ((spin & 31U) == 31U) {
+                if ((uint64_t)Time_current_nanos() >= waitDeadlineNs) {
+                    break;
+                }
+                HelixMutator_SafeYieldBackoff(callerIsMutator);
+            } else {
+                Helix_CpuPause();
+            }
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Short STW Init-Young
@@ -3879,8 +3918,25 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                    atomic_load_explicit(&r->permanentPinCount,
                                                         memory_order_seq_cst) ==
                                        0U)) {
+                            // Non-VT exact-traced `!LEAF` regions have zero
+                            // permanent/transient pins and zero
+                            // `YOUNG_FULL_SCAN` overhead (Phase F2a prunes dead
+                            // objects & cards). When free headroom is healthy,
+                            // grant a bounded 4-cycle horizon so transient
+                            // 2-cycle stack pins unpin and evacuate cleanly in
+                            // Young instead of tenuring sparse regions into Old
+                            // (`pinTenureZeroPerm`).
+                            uint8_t exactNonLeafPromoAge = effPromoAge;
+                            uint8_t nonLeafHorizon =
+                                (heap->maxPromotionAge < 4U)
+                                    ? heap->maxPromotionAge
+                                    : 4U;
+                            if (!vtPinned && availFreeNow > reserveR + 4U &&
+                                exactNonLeafPromoAge < nonLeafHorizon) {
+                                exactNonLeafPromoAge = nonLeafHorizon;
+                            }
                             if (HelixPolicy_WillPinnedRegionTenureThisStw(
-                                    oldActive, curAge, effPromoAge, 0U,
+                                    oldActive, curAge, exactNonLeafPromoAge, 0U,
                                     false)) {
                                 HelixRegion_SetFlag(
                                     r, HELIX_REGION_FLAG_YOUNG_PIN_TENURING);

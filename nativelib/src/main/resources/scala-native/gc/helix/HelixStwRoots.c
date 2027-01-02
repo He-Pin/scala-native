@@ -831,6 +831,9 @@ static void *helixHandleToScan(HelixHeap *heap, const HelixSpecialEntry *entry,
             &heap->regions[rIdx].state, memory_order_relaxed))) {
         return NULL;
     }
+    if (entry->youngCleanHandle == HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN) {
+        return NULL;
+    }
     void *cachedSkipHandle =
         skipYoungClean ? entry->youngCleanHandle
                        : (skipOldGroupCached ? entry->oldPinHandle : NULL);
@@ -1138,6 +1141,53 @@ void helix_scanSpecialEntrySTW(
                     HelixSpecialEntry_ClearYoungCache(entry);
                 }
             }
+        }
+    }
+    // O(1) zero-deref fast path during Init-Group-g STW for verified
+    // single-immutable-raw-ptr owners (`HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN`):
+    // skip without touching `obj` or `allocBitmap` whenever the immutable
+    // target is permanently NULL (in Old prefix) or targets an active
+    // non-`YOUNG_EAGER`, non-`RAW_PTR` Old/Humongous region outside Group g
+    // (`groupBits` bit 0). If `cachedTargetR` IS in `groupBits`, fall through
+    // to the exact scan without invalidating the immutable cache.
+    if (cachedYoungClean == HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN &&
+        filter == HELIX_ROOT_FILTER_OLD_GROUP && pinRegions && onObj == NULL &&
+        !isOldMarkMode &&
+        LIKELY(atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                    memory_order_relaxed) == HELIX_CSET_NONE)) {
+        uint32_t cachedTargetR = entry->youngPinR0;
+        if (cachedTargetR == UINT32_MAX) {
+            if (LIKELY(inOldPrefix && !isYoungRegionState(st))) {
+                if (outYoungSkipped != NULL) {
+                    (*outYoungSkipped)++;
+                }
+                return;
+            }
+            HelixSpecialEntry_ClearYoungCache(entry);
+        } else if (LIKELY(cachedTargetR < committed)) {
+            HelixRegion *tr = &heap->regions[cachedTargetR];
+            HelixRegionState tst = (HelixRegionState)atomic_load_explicit(
+                &tr->state, memory_order_relaxed);
+            uint32_t tFlags =
+                atomic_load_explicit(&tr->regionFlags, memory_order_relaxed);
+            if ((tst == HELIX_REGION_OLD ||
+                 tst == HELIX_REGION_HUMONGOUS_START ||
+                 tst == HELIX_REGION_HUMONGOUS_CONT) &&
+                (tFlags & (HELIX_REGION_FLAG_YOUNG_EAGER |
+                           HELIX_REGION_FLAG_RAW_PTR)) == 0U) {
+                if (groupBits != NULL &&
+                    ((groupBits[cachedTargetR >> 6] >> (cachedTargetR & 63U)) &
+                     1ULL) == 0ULL) {
+                    if (outYoungSkipped != NULL) {
+                        (*outYoungSkipped)++;
+                    }
+                    return;
+                }
+            } else {
+                HelixSpecialEntry_ClearYoungCache(entry);
+            }
+        } else {
+            HelixSpecialEntry_ClearYoungCache(entry);
         }
     }
     // O(1) fast path for dormant one-shot virtual threads during Init-Group-g
@@ -1779,7 +1829,13 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
         atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, true,
                               memory_order_release);
     }
-    HelixHeap_ShrinkSpecialObjectsLocked(heap);
+    if (heap->specialObjectCap > 256U &&
+        heap->specialObjectCount * 4U <= heap->specialObjectCap) {
+        // Defer `realloc` shrink outside STW via
+        // `HelixHeap_RebuildSpecialHashIfNeeded`.
+        atomic_store_explicit(&heap->specialObjectHashNeedsRebuild, true,
+                              memory_order_release);
+    }
     atomic_store_explicit(&heap->specialObjectCountHint,
                           heap->specialObjectCount, memory_order_relaxed);
     helix_mutex_unlock(&heap->specialObjectsLock);
@@ -2046,7 +2102,7 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                     if (i + 12U < end) {
                         void *ych12 = specialEntries[i + 12U].youngCleanHandle;
                         bool immSkip12 =
-                            isYoungCleanFilter &&
+                            (isYoungCleanFilter || isOldGroupPinFilter) &&
                             ych12 == HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN;
                         Object *p12 =
                             immSkip12 ? NULL : specialEntries[i + 12U].obj;

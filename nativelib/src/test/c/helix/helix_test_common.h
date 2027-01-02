@@ -624,5 +624,6 @@ void test_weakref_young_eager_rescue_dedup_and_verify(void);
 void test_offheap_immutable_raw_ptr_prune_and_young_pin_bm_dirty(void);
 void test_after_fork_young_pin_bm_dirty_and_window_b_weak_slots(void);
 void test_unmanaged_lvb_buffer_safety_stw_stableroot_and_slice_queue(void);
+void test_pbuf_ring_supply_special_pre_drain_skew_and_pin_horizon(void);
 
 #endif // HELIX_TEST_COMMON_H

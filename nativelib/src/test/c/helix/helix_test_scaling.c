@@ -415,8 +415,19 @@ static void verifyFreeBitmapInvariants(void) {
         assert((h & c) == 0ULL);
         totalPop += (uint32_t)__builtin_popcountll(h | c);
     }
-    assert(totalPop == atomic_load_explicit(&helixHeap.freeRegionCount,
-                                            memory_order_acquire));
+    uint32_t magPop = 0U;
+    for (uint32_t s = 0U; s < HELIX_HOT_FREE_MAG_CAP; s++) {
+        uint32_t id = atomic_load_explicit(&helixHeap.hotFreeMag.slots[s],
+                                           memory_order_acquire);
+        if (id != UINT32_MAX) {
+            assert(id < committed);
+            magPop++;
+        }
+    }
+    assert(magPop == atomic_load_explicit(&helixHeap.hotFreeMag.count,
+                                          memory_order_acquire));
+    assert(totalPop + magPop == atomic_load_explicit(&helixHeap.freeRegionCount,
+                                                     memory_order_acquire));
     for (uint32_t i = 0; i < committed; i++) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &helixHeap.regions[i].state, memory_order_relaxed);
@@ -424,10 +435,20 @@ static void verifyFreeBitmapInvariants(void) {
             (helixHeap.freeHotBitmap[i >> 6] & (1ULL << (i & 63U))) != 0ULL;
         bool inCold =
             (helixHeap.freeColdBitmap[i >> 6] & (1ULL << (i & 63U))) != 0ULL;
+        bool inMag = false;
+        for (uint32_t s = 0U; s < HELIX_HOT_FREE_MAG_CAP; s++) {
+            if (atomic_load_explicit(&helixHeap.hotFreeMag.slots[s],
+                                     memory_order_acquire) == i) {
+                inMag = true;
+                break;
+            }
+        }
+        uint32_t owners =
+            (inHot ? 1U : 0U) + (inCold ? 1U : 0U) + (inMag ? 1U : 0U);
         if (st == HELIX_REGION_FREE) {
-            assert(inHot != inCold);
+            assert(owners == 1U);
         } else {
-            assert(!inHot && !inCold);
+            assert(owners == 0U);
         }
     }
     mutex_unlock(&helixHeap.regionLock);

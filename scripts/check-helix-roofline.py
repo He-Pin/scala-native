@@ -568,6 +568,9 @@ int main(void) {
     PROBE_GROUP("Mutator", HelixMutatorThread, satbAckEpoch);
     PROBE_GROUP("ActivePool", HelixActiveRegionPool, slots);
     PROBE_GROUP("ActivePool", HelixActiveRegionPool, stripeRefillMask);
+    PROBE_GROUP("HotFreeMag", HelixHotFreeMag, slots);
+    PROBE_GROUP("HotFreeMag", HelixHotFreeMag, head);
+    PROBE_GROUP("HotFreeMag", HelixHotFreeMag, tail);
     printf("APOOL_STRIPE_COUNT=%zu,%zu\n",
            offsetof(HelixActiveRegionPool, stripeCount),
            sizeof(((HelixActiveRegionPool *)0)->stripeCount));

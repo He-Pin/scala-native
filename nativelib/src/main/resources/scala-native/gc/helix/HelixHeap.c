@@ -1690,6 +1690,8 @@ void HelixHeap_DrainHotFreeMagLocked(HelixHeap *heap) {
         }
         atomic_store_explicit(&mag->count, 0U, memory_order_release);
     }
+    atomic_store_explicit(&mag->head, 0U, memory_order_relaxed);
+    atomic_store_explicit(&mag->tail, 0U, memory_order_relaxed);
     atomic_fetch_sub_explicit(&mag->draining, 1U, memory_order_release);
 }
 
@@ -4783,6 +4785,43 @@ static inline bool helixHotFreeMagEligible(const HelixHeap *heap,
            atomic_load_explicit(&heap->phase, memory_order_acquire) !=
                HELIX_PHASE_FULL_STW;
 }
+
+static inline void helixHotFreeMagEffectiveLimits(uint32_t committed,
+                                                  uint32_t *outCap,
+                                                  uint32_t *outBatch) {
+    // Scale staged supply-ring occupancy cap with committed region count so
+    // compact heaps (e.g. 64m/256m = 256..1024 regions) stage at most 16
+    // regions (batch 8, preserving contiguous-span headroom in `freeHotBitmap`)
+    // while large multi-GB server heaps (`committed >= 1024`) utilize the full
+    // 64-slot / 32-batch `PBUF_RING` lock-free supply ring.
+    uint32_t effCap = (committed >= 1024U) ? HELIX_HOT_FREE_MAG_CAP : 16U;
+    *outCap = effCap;
+    *outBatch = effCap >> 1U;
+}
+
+static inline bool
+helixHotFreeMagFindEmptySlotLocked(const HelixHotFreeMag *mag, bool singleNuma,
+                                   uint32_t curTail, uint32_t *outIdx) {
+    if (LIKELY(singleNuma)) {
+        uint32_t idx = curTail & HELIX_HOT_FREE_MAG_MASK;
+        if (atomic_load_explicit(&mag->slots[idx], memory_order_acquire) !=
+            UINT32_MAX) {
+            return false;
+        }
+        *outIdx = idx;
+        return true;
+    }
+    uint32_t start = curTail & HELIX_HOT_FREE_MAG_MASK;
+    for (uint32_t k = 0U; k < HELIX_HOT_FREE_MAG_CAP; k++) {
+        uint32_t idx = (start + k) & HELIX_HOT_FREE_MAG_MASK;
+        if (atomic_load_explicit(&mag->slots[idx], memory_order_acquire) ==
+            UINT32_MAX) {
+            *outIdx = idx;
+            return true;
+        }
+    }
+    return false;
+}
 #endif
 
 static void helixHotFreeMagRefillLocked(HelixHeap *heap, uint32_t committed) {
@@ -4798,14 +4837,9 @@ static void helixHotFreeMagRefillLocked(HelixHeap *heap, uint32_t committed) {
     if (atomic_load_explicit(&mag->draining, memory_order_acquire) != 0U) {
         return;
     }
-    // Scale staged magazine cap continuously with committed region count so
-    // compact heaps (e.g. 64m/256m = 256..1024 regions) stage at most 16
-    // regions (batch 8, preventing contiguous-span starvation in
-    // `freeHotBitmap` and keeping `effMin + batch` tight even after heap growth
-    // to 128-256 MiB) while large multi-GB server heaps (`committed >= 1024`)
-    // use the full 32-slot / 16-batch lock-free refill.
-    uint32_t effCap = (committed >= 1024U) ? HELIX_HOT_FREE_MAG_CAP : 16U;
-    uint32_t effBatch = effCap >> 1U;
+    uint32_t effCap = 0U;
+    uint32_t effBatch = 0U;
+    helixHotFreeMagEffectiveLimits(committed, &effCap, &effBatch);
     uint32_t curMag = atomic_load_explicit(&mag->count, memory_order_acquire);
     if (curMag >= effBatch) {
         return;
@@ -4825,15 +4859,13 @@ static void helixHotFreeMagRefillLocked(HelixHeap *heap, uint32_t committed) {
     if (want > room) {
         want = room;
     }
+    bool singleNuma = (heap->numaNodeCount <= 1U);
+    uint32_t curTail = atomic_load_explicit(&mag->tail, memory_order_relaxed);
     uint32_t staged = 0U;
-    uint32_t slotScan = 0U;
     for (uint32_t n = 0U; n < want; n++) {
-        while (slotScan < effCap &&
-               atomic_load_explicit(&mag->slots[slotScan],
-                                    memory_order_acquire) != UINT32_MAX) {
-            slotScan++;
-        }
-        if (slotScan >= effCap) {
+        uint32_t dstIdx = 0U;
+        if (!helixHotFreeMagFindEmptySlotLocked(mag, singleNuma, curTail,
+                                                &dstIdx)) {
             break;
         }
         uint32_t sid = freeHotBitmapPopLowestLocked(heap, committed);
@@ -4841,17 +4873,175 @@ static void helixHotFreeMagRefillLocked(HelixHeap *heap, uint32_t committed) {
             break;
         }
         HelixFreqSketch_Increment(&heap->decayChurnSketch, sid);
-        // Publish `slots[slotScan] = sid` (release) strictly BEFORE
-        // incrementing `count` (release) so every `count` ticket acquired by a
-        // lock-free popper corresponds 1:1 to a visible occupied slot.
-        atomic_store_explicit(&mag->slots[slotScan], sid, memory_order_release);
-        atomic_fetch_add_explicit(&mag->count, 1U, memory_order_release);
-        slotScan++;
+        atomic_store_explicit(&mag->slots[dstIdx], sid, memory_order_release);
+        curTail = singleNuma ? (curTail + 1U) : (dstIdx + 1U);
         staged++;
     }
     if (staged > 0U) {
+        // Publish all `staged` slots (`release`) and `tail` (`release`)
+        // strictly BEFORE the single batch-doorbell `count += staged`
+        // (`release`) so every lock-free consumer claiming a ticket observes
+        // its published ring slot with zero per-slot atomic RMWs.
+        atomic_store_explicit(&mag->tail, curTail, memory_order_release);
+        atomic_fetch_add_explicit(&mag->count, staged, memory_order_release);
         atomic_fetch_add_explicit(&mag->refillBatches, 1ULL,
                                   memory_order_relaxed);
+    }
+#endif
+}
+
+void HelixHeap_ReleaseFreeRegionsBatchLocked(HelixHeap *heap,
+                                             const uint32_t *ids,
+                                             uint32_t count,
+                                             bool allowDirectSupply) {
+    if (ids == NULL || count == 0U) {
+        return;
+    }
+#ifdef SCALANATIVE_GC_HELIX_NO_MMU
+    (void)allowDirectSupply;
+    for (uint32_t k = 0U; k < count; k++) {
+        uint32_t rId = ids[k];
+        HelixRegion *r = &heap->regions[rId];
+        atomic_store_explicit(&r->state, HELIX_REGION_FREE,
+                              memory_order_release);
+        helixFreeBitmapAddLocked(heap, rId);
+    }
+    atomic_fetch_add_explicit(&heap->freeRegionCount, count,
+                              memory_order_release);
+#else
+    uint32_t committed =
+        atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+    HelixHotFreeMag *mag = &heap->hotFreeMag;
+    bool canSupply =
+        allowDirectSupply && helixHotFreeMagEligible(heap, committed) &&
+        atomic_load_explicit(&mag->draining, memory_order_acquire) == 0U;
+
+    uint32_t effCap = 0U;
+    uint32_t effBatch = 0U;
+    helixHotFreeMagEffectiveLimits(committed, &effCap, &effBatch);
+
+    uint32_t directWant = 0U;
+    if (canSupply) {
+        uint32_t curMag =
+            atomic_load_explicit(&mag->count, memory_order_acquire);
+        uint32_t freeAfter =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire) +
+            count;
+        uint32_t effMin = HelixHeap_EffectiveMutatorMinFree(heap);
+        if (curMag < effCap && freeAfter > effMin + effBatch) {
+            uint32_t surplus = freeAfter - effMin - effBatch;
+            uint32_t room = effCap - curMag;
+            directWant = (room < surplus) ? room : surplus;
+        }
+    }
+
+    if (directWant == 0U) {
+        for (uint32_t k = 0U; k < count; k++) {
+            uint32_t rId = ids[k];
+            HelixRegion *r = &heap->regions[rId];
+            atomic_store_explicit(&r->state, HELIX_REGION_FREE,
+                                  memory_order_release);
+            helixFreeBitmapAddLocked(heap, rId);
+        }
+        atomic_fetch_add_explicit(&heap->freeRegionCount, count,
+                                  memory_order_release);
+        return;
+    }
+
+    // LAFF-preserving, quad-safe `PBUF_RING` direct reclaim supply:
+    // 1. Mark all `count` regions `HELIX_REGION_FREE`, adding DIRTY bits to
+    //    `freeHotBitmap` WITHOUT scheduling `decayWheel` yet.
+    // 2. Publish `freeRegionCount += count` (`release`) STRICTLY BEFORE
+    //    writing `mag->slots[]` and firing the single batch doorbell.
+    // 3. Pop up to `directWant` strictly lowest-address, partial-quad-first
+    //    DIRTY regions from `freeHotBitmap` into `hotFreeMag` with ONE batch
+    //    doorbell `mag->count += staged` (zero `decayWheel` churn for supplied
+    //    regions, 100% LAFF tail-shrink preservation, and 100%
+    //    `HelixSuperRegionQuads` partial-quad preservation).
+    // 4. Schedule `decayWheel` ONLY for reclaimed DIRTY regions still remaining
+    //    in `freeHotBitmap`, sampling `helixMonotonicNowNs()` once per batch.
+    for (uint32_t k = 0U; k < count; k++) {
+        uint32_t rId = ids[k];
+        HelixRegion *r = &heap->regions[rId];
+        atomic_store_explicit(&r->state, HELIX_REGION_FREE,
+                              memory_order_release);
+        if (r->decayState == HELIX_REGION_DECAY_DIRTY) {
+            uint32_t w = rId >> 6;
+            uint64_t bit = 1ULL << (rId & 63U);
+            bool wasMuzzy = (heap->freeMuzzyBitmap[w] & bit) != 0ULL;
+            bool wasClean =
+                ((heap->freeColdBitmap[w] & ~heap->freeMuzzyBitmap[w]) & bit) !=
+                0ULL;
+            heap->freeHotBitmap[w] |= bit;
+            heap->freeMuzzyBitmap[w] &= ~bit;
+            heap->freeColdBitmap[w] &= ~bit;
+            if (wasMuzzy) {
+                helixFreeCountAdjustMuzzyLocked(heap, -1);
+            }
+            if (wasClean) {
+                helixFreeCountAdjustCleanLocked(heap, -1);
+            }
+        } else {
+            helixFreeBitmapAddLocked(heap, rId);
+        }
+    }
+
+    atomic_fetch_add_explicit(&heap->freeRegionCount, count,
+                              memory_order_release);
+
+    bool singleNuma = (heap->numaNodeCount <= 1U);
+    uint32_t curTail = atomic_load_explicit(&mag->tail, memory_order_relaxed);
+    uint32_t staged = 0U;
+    for (uint32_t n = 0U; n < directWant; n++) {
+        uint32_t dstIdx = 0U;
+        if (!helixHotFreeMagFindEmptySlotLocked(mag, singleNuma, curTail,
+                                                &dstIdx)) {
+            break;
+        }
+        uint32_t sid = freeHotBitmapPopLowestLocked(heap, committed);
+        if (sid == UINT32_MAX) {
+            break;
+        }
+        HelixFreqSketch_Increment(&heap->decayChurnSketch, sid);
+        atomic_store_explicit(&mag->slots[dstIdx], sid, memory_order_release);
+        curTail = singleNuma ? (curTail + 1U) : (dstIdx + 1U);
+        staged++;
+    }
+    if (staged > 0U) {
+        atomic_store_explicit(&mag->tail, curTail, memory_order_release);
+        atomic_fetch_add_explicit(&mag->count, staged, memory_order_release);
+        atomic_fetch_add_explicit(&mag->refillBatches, 1ULL,
+                                  memory_order_relaxed);
+        atomic_fetch_add_explicit(&mag->directSupplyCount, (uint64_t)staged,
+                                  memory_order_relaxed);
+    }
+
+    if (heap->decayWheel.nodes != NULL) {
+        uint64_t nowNs = helixMonotonicNowNs();
+        uint64_t baseNs = (nowNs > heap->decayWheel.currentNs)
+                              ? nowNs
+                              : heap->decayWheel.currentNs;
+        if (heap->decayWheel.scheduledCount == 0U &&
+            baseNs > heap->decayWheel.currentNs) {
+            heap->decayWheel.currentNs = baseNs;
+        }
+        for (uint32_t k = 0U; k < count; k++) {
+            uint32_t rId = ids[k];
+            if (heap->regions[rId].decayState != HELIX_REGION_DECAY_DIRTY) {
+                continue;
+            }
+            if ((heap->freeHotBitmap[rId >> 6] & (1ULL << (rId & 63U))) ==
+                0ULL) {
+                continue;
+            }
+            uint8_t ticks = helixDecayGraceTicksLocked(heap, committed, rId);
+            uint64_t delayNs = (uint64_t)ticks * HELIX_IDLE_DECAY_INTERVAL_NS;
+            uint64_t expireNs = (delayNs > UINT64_MAX - baseNs)
+                                    ? UINT64_MAX
+                                    : (baseNs + delayNs);
+            HelixDecayWheel_Schedule(&heap->decayWheel, rId, expireNs,
+                                     ticks > 2U);
+        }
     }
 #endif
 }
@@ -5025,7 +5215,21 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
     helixConsumeGcToSpaceReserve(heap, reserveMode, 1U);
 
     int preferredSlot = -1;
-    if (heap->numaNodeCount > 1U) {
+    uint32_t id = UINT32_MAX;
+    if (LIKELY(heap->numaNodeCount <= 1U)) {
+        // Single-NUMA wait-free O(1) `PBUF_RING` consumer pop:
+        // Holding an exclusive `mag->count` ticket guarantees by the
+        // Pigeonhole Principle over `mo(count)` & `mo(head)` (`acq_rel`) that
+        // `slots[pos]` was published with `release` by the producer strictly
+        // before our `fetch_add(&mag->head, 1U, acq_rel)`.
+        uint32_t pos =
+            atomic_fetch_add_explicit(&mag->head, 1U, memory_order_acq_rel) &
+            HELIX_HOT_FREE_MAG_MASK;
+        id = atomic_exchange_explicit(&mag->slots[pos], UINT32_MAX,
+                                      memory_order_acq_rel);
+        assert(id != UINT32_MAX &&
+               "hotFreeMag single-NUMA ring slot empty despite valid ticket");
+    } else {
         if (pool != NULL) {
             uint32_t curStripes =
                 atomic_load_explicit(&pool->stripeCount, memory_order_relaxed);
@@ -5035,42 +5239,44 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
             preferredSlot =
                 HelixHeap_CurrentNumaSlot(heap, (uintptr_t)&preferredSlot);
         }
-    }
-    uint32_t startSlot = (uint32_t)(((uintptr_t)&startSlot >> 6) ^
-                                    ((uintptr_t)pool >> 7) ^ (stripeIdx * 7U)) &
-                         (HELIX_HOT_FREE_MAG_CAP - 1U);
-    uint32_t id = UINT32_MAX;
-    if (preferredSlot >= 0) {
-        uint32_t wantSlot = (uint32_t)preferredSlot % heap->numaNodeCount;
-        for (uint32_t k = 0U; k < HELIX_HOT_FREE_MAG_CAP; k++) {
-            uint32_t idx = (startSlot + k) & (HELIX_HOT_FREE_MAG_CAP - 1U);
-            uint32_t peek =
-                atomic_load_explicit(&mag->slots[idx], memory_order_acquire);
-            if (peek != UINT32_MAX && HelixPolicy_NumaSlotForRegion(
-                                          peek, heap->numaBlockShift,
-                                          heap->numaNodeCount) == wantSlot) {
-                if (atomic_compare_exchange_strong_explicit(
-                        &mag->slots[idx], &peek, UINT32_MAX,
-                        memory_order_acq_rel, memory_order_relaxed)) {
-                    id = peek;
-                    break;
+        uint32_t startSlot =
+            (uint32_t)(((uintptr_t)&startSlot >> 6) ^ ((uintptr_t)pool >> 7) ^
+                       (stripeIdx * 7U)) &
+            HELIX_HOT_FREE_MAG_MASK;
+        if (preferredSlot >= 0) {
+            uint32_t wantSlot = (uint32_t)preferredSlot % heap->numaNodeCount;
+            for (uint32_t k = 0U; k < HELIX_HOT_FREE_MAG_CAP; k++) {
+                uint32_t idx = (startSlot + k) & HELIX_HOT_FREE_MAG_MASK;
+                uint32_t peek = atomic_load_explicit(&mag->slots[idx],
+                                                     memory_order_acquire);
+                if (peek != UINT32_MAX &&
+                    HelixPolicy_NumaSlotForRegion(peek, heap->numaBlockShift,
+                                                  heap->numaNodeCount) ==
+                        wantSlot) {
+                    if (atomic_compare_exchange_strong_explicit(
+                            &mag->slots[idx], &peek, UINT32_MAX,
+                            memory_order_acq_rel, memory_order_relaxed)) {
+                        id = peek;
+                        break;
+                    }
                 }
             }
         }
-    }
-    // Guaranteed bounded convergence: holding a `mag->count` ticket while
-    // `activePoppers >= 1` blocks `Drain`, and `Refill` publishes `slots[s]`
-    // before incrementing `count`, so >= 1 occupied slot always remains.
-    while (id == UINT32_MAX) {
-        for (uint32_t k = 0U; k < HELIX_HOT_FREE_MAG_CAP; k++) {
-            uint32_t idx = (startSlot + k) & (HELIX_HOT_FREE_MAG_CAP - 1U);
-            if (atomic_load_explicit(&mag->slots[idx], memory_order_acquire) !=
-                UINT32_MAX) {
-                uint32_t got = atomic_exchange_explicit(
-                    &mag->slots[idx], UINT32_MAX, memory_order_acq_rel);
-                if (got != UINT32_MAX) {
-                    id = got;
-                    break;
+        // Guaranteed bounded convergence: holding a `mag->count` ticket while
+        // `activePoppers >= 1` blocks `Drain`, and `Refill` publishes
+        // `slots[s]` before incrementing `count`, so >= 1 occupied slot always
+        // remains.
+        while (id == UINT32_MAX) {
+            for (uint32_t k = 0U; k < HELIX_HOT_FREE_MAG_CAP; k++) {
+                uint32_t idx = (startSlot + k) & HELIX_HOT_FREE_MAG_MASK;
+                if (atomic_load_explicit(&mag->slots[idx],
+                                         memory_order_acquire) != UINT32_MAX) {
+                    uint32_t got = atomic_exchange_explicit(
+                        &mag->slots[idx], UINT32_MAX, memory_order_acq_rel);
+                    if (got != UINT32_MAX) {
+                        id = got;
+                        break;
+                    }
                 }
             }
         }
@@ -8027,8 +8233,9 @@ static void helixRebuildSpecialHashForMinCapLocked(HelixHeap *heap,
             size_t existingIdx = (size_t)(heap->specialObjectHash[pos] - 1U);
             if (existingIdx < outIdx &&
                 heap->specialObjects[existingIdx].obj == obj) {
-                // Conservative dedup merge: force fresh scan on next STW.
-                HelixSpecialEntry_ClearAllCaches(
+                // Conservative dedup merge: clear mutable caches while
+                // preserving verified `HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN`.
+                HelixSpecialEntry_ClearMutableCaches(
                     &heap->specialObjects[existingIdx]);
                 dup = true;
                 break;
@@ -8066,6 +8273,7 @@ void HelixHeap_RebuildSpecialHashIfNeeded(HelixHeap *heap) {
         return;
     }
     helix_mutex_lock(&heap->specialObjectsLock);
+    HelixHeap_ShrinkSpecialObjectsLocked(heap);
     if (heap->specialObjectCount > 0U &&
         (heap->specialObjectHash == NULL ||
          heap->specialObjectHashSynced != heap->specialObjectCount)) {
@@ -8134,7 +8342,8 @@ bool HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(HelixHeap *heap,
             size_t curIdx = (size_t)(slot - 1U);
             if (curIdx < heap->specialObjectCount &&
                 heap->specialObjects[curIdx].obj == obj) {
-                HelixSpecialEntry_ClearAllCaches(&heap->specialObjects[curIdx]);
+                HelixSpecialEntry_ClearMutableCaches(
+                    &heap->specialObjects[curIdx]);
                 atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                       memory_order_relaxed);
                 return false;
@@ -8209,7 +8418,7 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
                 size_t idx = (size_t)(slot - 1U);
                 if (idx < heap->specialObjectCount &&
                     heap->specialObjects[idx].obj == obj) {
-                    HelixSpecialEntry_ClearAllCaches(
+                    HelixSpecialEntry_ClearMutableCaches(
                         &heap->specialObjects[idx]);
                     atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                           memory_order_relaxed);
@@ -8223,7 +8432,7 @@ helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
     // OOM fallback linear scan (only reached if hash calloc failed).
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
         if (heap->specialObjects[i].obj == obj) {
-            HelixSpecialEntry_ClearAllCaches(&heap->specialObjects[i]);
+            HelixSpecialEntry_ClearMutableCaches(&heap->specialObjects[i]);
             atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                   memory_order_relaxed);
             return true;
@@ -8329,6 +8538,9 @@ static void helixAppendSpecialArrayRawLocked(HelixHeap *heap, Object **objs,
     HELIX_REQUIRES(&heap->specialObjectsLock) {
     bool anyMutated = false;
     for (size_t i = 0U; i < count; i++) {
+        if (i + 8U < count && objs[i + 8U] != NULL) {
+            HelixSwar_PrefetchReadL1(objs[i + 8U]);
+        }
         Object *obj = objs[i];
         if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
             continue;
@@ -8363,6 +8575,9 @@ static bool helixInsertSpecialArrayFastLocked(HelixHeap *heap, Object **objs,
         heap->specialObjectHashSynced == heap->specialObjectCount) {
         bool anyMutated = false;
         for (size_t i = 0U; i < count; i++) {
+            if (i + 8U < count && objs[i + 8U] != NULL) {
+                HelixSwar_PrefetchReadL1(objs[i + 8U]);
+            }
             Object *obj = objs[i];
             if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
                 continue;
@@ -8391,6 +8606,9 @@ static bool helixInsertSpecialArrayFastLocked(HelixHeap *heap, Object **objs,
         return true;
     }
     for (size_t i = 0U; i < count; i++) {
+        if (i + 8U < count && objs[i + 8U] != NULL) {
+            HelixSwar_PrefetchReadL1(objs[i + 8U]);
+        }
         Object *obj = objs[i];
         if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
             continue;

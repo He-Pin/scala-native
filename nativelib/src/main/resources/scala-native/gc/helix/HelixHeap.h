@@ -144,6 +144,19 @@ static inline void HelixSpecialEntry_ClearAllCaches(HelixSpecialEntry *entry) {
     HelixSpecialEntry_ClearOldPinCache(entry);
 }
 
+// Clear mutable per-entry caches on duplicate re-registration while preserving
+// `HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN` + `youngPinR0/R1` (valid for the
+// lifetime of a live single-immutable-raw-ptr object because dead entries are
+// always pruned before region reclamation).
+static inline void
+HelixSpecialEntry_ClearMutableCaches(HelixSpecialEntry *entry) {
+    if (entry->youngCleanHandle != HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN) {
+        HelixSpecialEntry_ClearYoungCache(entry);
+    }
+    entry->oldMarkScannedHandle = NULL;
+    HelixSpecialEntry_ClearOldPinCache(entry);
+}
+
 // WeakSlots regions registered outside the heap (e.g. GC.WeakSlots).
 typedef struct HelixWeakSlotRegion {
     void **slots;
@@ -358,16 +371,26 @@ _Static_assert(
     "HelixActiveRegionPool write-hot control line must stay disjoint from "
     "read-mostly slots[] and stripeCount");
 
-// Bounded lock-free hot DIRTY free-region magazine (`HELIX_HOT_FREE_MAG_CAP`
-// = 32): batch-refilled up to 16 regions per `regionLock` acquisition on large
-// multi-core heaps (`committed >= 64`, `quarantineCap == 0`, `!NO_MMU`) so
-// 16-64 core TLAB/PLAB refills avoid global `regionLock` serialization.
-// Regions in `slots[]` remain `HELIX_REGION_FREE` & `HELIX_REGION_DECAY_DIRTY`
-// with bits cleared from `freeHotBitmap` and `freeRegionCount` unchanged until
-// claimed. `activePoppers` / `draining` form a strict C11 `seq_cst` Dekker
-// quiescence barrier so `HelixHeap_DrainHotFreeMagLocked` observes zero
-// in-flight pops before contiguous search, decay, Full-STW, or shutdown.
-#define HELIX_HOT_FREE_MAG_CAP 32U
+// Bounded lock-free `PBUF_RING`-style hot DIRTY free-region supply ring
+// (`HELIX_HOT_FREE_MAG_CAP` = 64):
+//   - Producer (`regionLock`-serialized: direct reclaim-batch supply in
+//     `HelixHeap_ReleaseFreeRegionsBatchLocked`, completed idle pre-zeroed
+//     regions, or slow-path `freeHotBitmap` refill) writes `K` `FREE+DIRTY`
+//     region IDs into `slots[(tail + i) & MASK]` (`release`), advances `tail`
+//     (`release`), and publishes ONE single batch doorbell `count += K`
+//     (`release`), eliminating post-GC mutator `regionLock` contention.
+//   - Consumers (lock-free, no `regionLock`): bracket with the strict C11
+//     `seq_cst` Dekker `activePoppers`/`draining` barrier, claim 1 `count`
+//     ticket (`CAS`), reserve 1 `freeRegionCount` (`CAS`, refunding `count`
+//     on failure), and on single-NUMA (`numaNodeCount <= 1`) execute a
+//     wait-free O(1) `pos = fetch_add(&head, 1, acq_rel) & MASK` +
+//     `exchange(slots[pos], UINT32_MAX, acq_rel)` (multi-NUMA keeps
+//     NUMA-local CAS preference scan).
+//   - Physically partitioned into 3 disjoint cache-line zones (`slots[]`,
+//     consumer `head`/`count`/`activePoppers`/`popHits`, and producer
+//     `tail`/`draining`/`refillBatches`/`directSupplyCount`).
+#define HELIX_HOT_FREE_MAG_CAP 64U
+#define HELIX_HOT_FREE_MAG_MASK (HELIX_HOT_FREE_MAG_CAP - 1U)
 #define HELIX_HOT_FREE_MAG_REFILL_BATCH 16U
 _Static_assert((HELIX_HOT_FREE_MAG_CAP & (HELIX_HOT_FREE_MAG_CAP - 1U)) == 0U,
                "HELIX_HOT_FREE_MAG_CAP must be a power of two");
@@ -375,16 +398,28 @@ _Static_assert((HELIX_HOT_FREE_MAG_CAP & (HELIX_HOT_FREE_MAG_CAP - 1U)) == 0U,
 typedef struct HelixHotFreeMag {
     _Alignas(
         HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) slots[HELIX_HOT_FREE_MAG_CAP];
-    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) count;
-    _Atomic(uint32_t) draining;
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) head;
+    _Atomic(uint32_t) count;
     _Atomic(uint32_t) activePoppers;
     atomic_uint_fast64_t popHits;
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) tail;
+    _Atomic(uint32_t) draining;
     atomic_uint_fast64_t refillBatches;
+    atomic_uint_fast64_t directSupplyCount;
 } HelixHotFreeMag;
 
 _Static_assert(
     (sizeof(HelixHotFreeMag) % HELIX_CACHE_LINE_SIZE) == 0U,
     "HelixHotFreeMag must be cache-line padded to prevent false sharing");
+_Static_assert(
+    (offsetof(HelixHotFreeMag, head) / HELIX_CACHE_LINE_SIZE) >
+            ((offsetof(HelixHotFreeMag, slots) +
+              sizeof(((HelixHotFreeMag *)0)->slots) - 1U) /
+             HELIX_CACHE_LINE_SIZE) &&
+        (offsetof(HelixHotFreeMag, tail) / HELIX_CACHE_LINE_SIZE) >
+            (offsetof(HelixHotFreeMag, head) / HELIX_CACHE_LINE_SIZE),
+    "HelixHotFreeMag slots[], consumer head, and producer tail must sit on "
+    "disjoint cache lines");
 
 // Multi-slot best-fit cache for 4x Logical Medium Super-Regions (`[h..h+3]`,
 // all `HELIX_REGION_OLD`). Managed bumps hold `lock` for ~20 ns with zero
@@ -1574,22 +1609,28 @@ static inline void HelixHotFreeMag_Init(HelixHotFreeMag *mag) {
     for (uint32_t i = 0U; i < HELIX_HOT_FREE_MAG_CAP; i++) {
         atomic_init(&mag->slots[i], UINT32_MAX);
     }
+    atomic_init(&mag->head, 0U);
     atomic_init(&mag->count, 0U);
-    atomic_init(&mag->draining, 0U);
     atomic_init(&mag->activePoppers, 0U);
     atomic_init(&mag->popHits, 0ULL);
+    atomic_init(&mag->tail, 0U);
+    atomic_init(&mag->draining, 0U);
     atomic_init(&mag->refillBatches, 0ULL);
+    atomic_init(&mag->directSupplyCount, 0ULL);
 }
 
 static inline void HelixHotFreeMag_ResetAfterFork(HelixHotFreeMag *mag) {
     for (uint32_t i = 0U; i < HELIX_HOT_FREE_MAG_CAP; i++) {
         atomic_store_explicit(&mag->slots[i], UINT32_MAX, memory_order_relaxed);
     }
+    atomic_store_explicit(&mag->head, 0U, memory_order_relaxed);
     atomic_store_explicit(&mag->count, 0U, memory_order_relaxed);
-    atomic_store_explicit(&mag->draining, 0U, memory_order_relaxed);
     atomic_store_explicit(&mag->activePoppers, 0U, memory_order_relaxed);
     atomic_store_explicit(&mag->popHits, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&mag->tail, 0U, memory_order_relaxed);
+    atomic_store_explicit(&mag->draining, 0U, memory_order_relaxed);
     atomic_store_explicit(&mag->refillBatches, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&mag->directSupplyCount, 0ULL, memory_order_relaxed);
 }
 
 static inline void HelixActivePool_Init(HelixActiveRegionPool *pool) {
@@ -3030,6 +3071,10 @@ static inline bool HelixHeap_IsYoungEagerSpanAlive(HelixHeap *heap,
                                HELIX_REGION_FLAG_LEAF_HIT);
 }
 void HelixHeap_DrainHotFreeMagLocked(HelixHeap *heap);
+void HelixHeap_ReleaseFreeRegionsBatchLocked(HelixHeap *heap,
+                                             const uint32_t *ids,
+                                             uint32_t count,
+                                             bool allowDirectSupply);
 
 // Quiesce any in-flight Unmanaged/foreign Step-1 CSet evacuations inside
 // Finish-Young / Reclaim-Young / Finish-Group STW (strictly after

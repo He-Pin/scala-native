@@ -1439,8 +1439,8 @@ static NOINLINE uintptr_t runCyclePinnedYoungGc1AndVerify(
     TestNode *child =
         (TestNode *)helixLoadRef((HelixAtomicRef_t *)&parent->next);
     verifyNode(child, 230902ULL);
-    assert((uintptr_t)child !=
-           (prevChildXor ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL));
+    assert(((uintptr_t)child ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL) !=
+           prevChildXor);
     uint32_t childR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)child);
     assert(atomic_load_explicit(&helixHeap.regions[childR].state,
                                 memory_order_acquire) ==
@@ -1490,8 +1490,8 @@ static NOINLINE void verifyTenuredOldMaterializesAndSurvives(
     TestNode *childAfter =
         (TestNode *)helixLoadRef((HelixAtomicRef_t *)&parentAfter->next);
     verifyNode(childAfter, 230902ULL);
-    assert((uintptr_t)childAfter !=
-           (prevChildXor ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL));
+    assert(((uintptr_t)childAfter ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL) !=
+           prevChildXor);
     parentAfter = NULL;
     childAfter = NULL;
 
@@ -1506,7 +1506,7 @@ static NOINLINE void verifyTenuredOldMaterializesAndSurvives(
     TestNode *auxAfter =
         (TestNode *)helixLoadRef((HelixAtomicRef_t *)&parentAfter3->aux);
     verifyNode(auxAfter, 230903ULL);
-    assert((uintptr_t)auxAfter != (auxXor ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL));
+    assert(((uintptr_t)auxAfter ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL) != auxXor);
 }
 
 NOINLINE void test_double_card_table_swap_and_pinned_young_single_pass(void) {

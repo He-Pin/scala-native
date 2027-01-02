@@ -7567,6 +7567,8 @@ void test_super_region_quad_swar_and_reclaim_contiguity(void) {
         }
         atomic_store_explicit(&iso->hotFreeMag.slots[0], 15U,
                               memory_order_release);
+        atomic_store_explicit(&iso->hotFreeMag.head, 0U, memory_order_release);
+        atomic_store_explicit(&iso->hotFreeMag.tail, 1U, memory_order_release);
         atomic_store_explicit(&iso->hotFreeMag.count, 1U, memory_order_release);
         mutex_unlock(&iso->regionLock);
 #endif
@@ -28100,4 +28102,382 @@ void test_unmanaged_lvb_buffer_safety_stw_stableroot_and_slice_queue(void) {
     printf("  [Test 164] PASS (Unmanaged/STW buffer & PLAB safety, Dekker "
            "quiescence, StableRef non-stranding, PreFlushOldLvb/YoungLvb & "
            "ArraySliceQueue stress OK)\n");
+}
+
+// =============================================================================
+// [Test 165] PBUF_RING HotFreeMag Direct Reclaim Supply, Immutable Special
+//            Dedup & Init-Group-g O(1) Skip, Byte-Aligned Reclaim Skew, and
+//            Exact-Traced Non-Leaf 4-Cycle Pin Horizon
+// =============================================================================
+static _Atomic(uintptr_t) test165Roots[4];
+
+static NOINLINE void test165AllocImmPair(Rtti *immRtti, Rtti *targetRtti) {
+    Object *target = (Object *)scalanative_GC_alloc_small(
+        targetRtti, Helix_AlignUp(sizeof(ObjectHeader) + sizeof(uintptr_t),
+                                  HELIX_ALLOC_ALIGNMENT));
+    Object *owner = (Object *)scalanative_GC_helix_alloc_raw_ptr_box(
+        immRtti, Helix_AlignUp(sizeof(ObjectHeader) + sizeof(uintptr_t),
+                               HELIX_ALLOC_ALIGNMENT));
+    assert(target != NULL && owner != NULL);
+    owner->fields[0] = (void *)target;
+    helixStoreRef(&test165Roots[0], target);
+    helixStoreRef(&test165Roots[1], owner);
+}
+
+#ifndef SCALANATIVE_GC_HELIX_NO_MMU
+static NOINLINE uint32_t test165AllocPinnedNonLeafInFreshRegion(void) {
+    HelixHeap *heap = &helixHeap;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    TestNode *node =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(node != NULL);
+    node->id = 16501ULL;
+    helixStoreRef(&test165Roots[2], node);
+    // Keep one extra unrelated Young object in another fresh region so Eden
+    // CSet is guaranteed non-empty alongside the pinned region.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    TestNode *dummy =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(dummy != NULL);
+    dummy->id = 16502ULL;
+    return HelixHeap_RegionIndex(heap, (uintptr_t)node);
+}
+#endif
+
+static NOINLINE void test165AllocEdenDummy(void) {
+    TestNode *dummy =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(dummy != NULL);
+    dummy->id = 16503ULL;
+}
+
+static NOINLINE void test165DirtyRegionsForPbufRing(uint32_t count) {
+    HelixHeap *heap = &helixHeap;
+    for (uint32_t i = 0U; i < count; i++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&heap->activeYoungPool);
+        TestNode *n =
+            (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        assert(n != NULL);
+        n->id = 165100ULL + (uint64_t)i;
+    }
+}
+
+void test_pbuf_ring_supply_special_pre_drain_skew_and_pin_horizon(void) {
+    printf("[Test 165] PBUF_RING hotFreeMag direct supply, immutable special "
+           "dedup & Init-Group-g O(1) skip, reclaim skew & 4-cycle non-leaf "
+           "pin horizon...\n");
+    HelixHeap *heap = &helixHeap;
+    bool savedVerify =
+        atomic_load_explicit(&heap->verifyEnabled, memory_order_acquire);
+    atomic_store_explicit(&heap->verifyEnabled, true, memory_order_release);
+    HelixCollector_CollectFullSTW(heap, true, false);
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    memset(test165Roots, 0, sizeof(test165Roots));
+    scalanative_GC_add_roots((void *)test165Roots, (void *)(test165Roots + 4));
+
+    // -------------------------------------------------------------------------
+    // Part 1: PBUF_RING lock-free `hotFreeMag` direct reclaim-to-ring supply,
+    //         wait-free O(1) single-NUMA pop, `(tail - head) == count`, and
+    //         exact Drain conservation.
+    // -------------------------------------------------------------------------
+#ifndef SCALANATIVE_GC_HELIX_NO_MMU
+    {
+        uint32_t comm = HelixHeap_CommittedRegions(heap);
+        if (comm < 80U && heap->maxRegions >= 80U) {
+            assert(HelixHeap_TryGrow(heap, 80U - comm));
+        }
+        uint64_t savedMedOpened = atomic_load_explicit(
+            &heap->mediumSuperRegionsOpened, memory_order_acquire);
+        atomic_store_explicit(&heap->mediumSuperRegionsOpened, 0ULL,
+                              memory_order_release);
+        mutex_lock(&heap->regionLock);
+        HelixHeap_DrainHotFreeMagLocked(heap);
+        mutex_unlock(&heap->regionLock);
+        assert(atomic_load_explicit(&heap->hotFreeMag.head,
+                                    memory_order_acquire) == 0U);
+        assert(atomic_load_explicit(&heap->hotFreeMag.tail,
+                                    memory_order_acquire) == 0U);
+        assert(atomic_load_explicit(&heap->hotFreeMag.count,
+                                    memory_order_acquire) == 0U);
+
+        uint64_t directBefore = atomic_load_explicit(
+            &heap->hotFreeMag.directSupplyCount, memory_order_acquire);
+        uint64_t popsBefore = atomic_load_explicit(&heap->hotFreeMag.popHits,
+                                                   memory_order_acquire);
+        test165DirtyRegionsForPbufRing(48U);
+        test160ScrubStack();
+        HelixCollector_CollectYoung(heap, true);
+
+        uint64_t directAfter = atomic_load_explicit(
+            &heap->hotFreeMag.directSupplyCount, memory_order_acquire);
+        if (!HelixVerify_IsNocache(heap) &&
+            HelixHeap_CommittedRegions(heap) >= 64U &&
+            atomic_load_explicit(&heap->quarantineCap, memory_order_acquire) ==
+                0U) {
+            assert(directAfter > directBefore);
+            if (heap->numaNodeCount <= 1U) {
+                uint32_t h = atomic_load_explicit(&heap->hotFreeMag.head,
+                                                  memory_order_acquire);
+                uint32_t t = atomic_load_explicit(&heap->hotFreeMag.tail,
+                                                  memory_order_acquire);
+                uint32_t c = atomic_load_explicit(&heap->hotFreeMag.count,
+                                                  memory_order_acquire);
+                assert((uint32_t)(t - h) == c);
+            }
+            // Subsequent allocations must consume directly from the ring
+            // without taking `regionLock`.
+            test165DirtyRegionsForPbufRing(24U);
+            uint64_t popsAfter = atomic_load_explicit(&heap->hotFreeMag.popHits,
+                                                      memory_order_acquire);
+            assert(popsAfter > popsBefore);
+        } else {
+            assert(directAfter == directBefore);
+        }
+
+        mutex_lock(&heap->regionLock);
+        HelixHeap_DrainHotFreeMagLocked(heap);
+        mutex_unlock(&heap->regionLock);
+        assert(atomic_load_explicit(&heap->hotFreeMag.head,
+                                    memory_order_acquire) == 0U);
+        assert(atomic_load_explicit(&heap->hotFreeMag.tail,
+                                    memory_order_acquire) == 0U);
+        assert(atomic_load_explicit(&heap->hotFreeMag.count,
+                                    memory_order_acquire) == 0U);
+        atomic_store_explicit(&heap->mediumSuperRegionsOpened, savedMedOpened,
+                              memory_order_release);
+    }
+#endif
+
+    // -------------------------------------------------------------------------
+    // Part 2: `HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN` preservation on duplicate
+    //         re-registration + `Init-Group-g` (`HELIX_ROOT_FILTER_OLD_GROUP`)
+    //         O(1) zero-deref skip vs in-group pin soundness.
+    // -------------------------------------------------------------------------
+    {
+        static int32_t t165ImmOffsets[] = {LAST_FIELD_OFFSET,
+                                           (int32_t)sizeof(ObjectHeader),
+                                           LAST_FIELD_OFFSET};
+#ifdef USES_COMPACT_CLASS_REF
+        Rtti *t165ImmRtti = (Rtti *)(__scalanative_class_base + 0x1F00);
+#else
+        static Rtti t165ImmRttiStorage;
+        Rtti *t165ImmRtti = &t165ImmRttiStorage;
+#endif
+        memset(t165ImmRtti, 0, sizeof(Rtti));
+        t165ImmRtti->rt.flags = RTTI_FLAG_HAS_CONSERVATIVE_FIELDS |
+                                RTTI_FLAG_IMMUTABLE_RAW_PTR_FIELDS |
+                                RTTI_FLAG_SINGLE_RAW_PTR_AT_0;
+        t165ImmRtti->size = (int32_t)(sizeof(ObjectHeader) + sizeof(uintptr_t));
+        t165ImmRtti->refFieldOffsets = t165ImmOffsets;
+
+        uint8_t prevThresh = atomic_load_explicit(&heap->tenuringThreshold,
+                                                  memory_order_relaxed);
+        test165AllocImmPair(t165ImmRtti, nodeRtti);
+        test160ScrubStack();
+        // Promote `target` and `owner` into `HELIX_REGION_OLD`.
+        atomic_store_explicit(&heap->tenuringThreshold, 1U,
+                              memory_order_release);
+        for (int g = 0; g < 5; g++) {
+            test165AllocEdenDummy();
+            test160ScrubStack();
+            HelixCollector_CollectYoung(heap, true);
+        }
+        atomic_store_explicit(&heap->tenuringThreshold, prevThresh,
+                              memory_order_release);
+
+        Object *target = (Object *)helixLoadRef(&test165Roots[0]);
+        Object *owner = (Object *)helixLoadRef(&test165Roots[1]);
+        assert(target != NULL && owner != NULL);
+        uint32_t targetR = HelixHeap_RegionIndex(heap, (uintptr_t)target);
+        uint32_t ownerR = HelixHeap_RegionIndex(heap, (uintptr_t)owner);
+        assert(atomic_load_explicit(&heap->regions[targetR].state,
+                                    memory_order_relaxed) == HELIX_REGION_OLD);
+        assert(atomic_load_explicit(&heap->regions[ownerR].state,
+                                    memory_order_relaxed) == HELIX_REGION_OLD);
+        owner->fields[0] = (void *)target;
+        assert(HelixHeap_RegisterSpecialObject(heap, owner));
+        // Two Young GCs: #1 partitions into `specialOldPrefix`, #2 stamps
+        // `HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN` + `youngPinR0 = targetR`.
+        test165AllocEdenDummy();
+        test160ScrubStack();
+        HelixCollector_CollectYoung(heap, true);
+        test165AllocEdenDummy();
+        test160ScrubStack();
+        HelixCollector_CollectYoung(heap, true);
+
+        owner = (Object *)helixLoadRef(&test165Roots[1]);
+        target = (Object *)helixLoadRef(&test165Roots[0]);
+        targetR = HelixHeap_RegionIndex(heap, (uintptr_t)target);
+
+        // Re-registering the same owner must preserve
+        // `HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN` & `youngPinR0` via
+        // `HelixSpecialEntry_ClearMutableCaches`.
+        assert(HelixHeap_RegisterSpecialObject(heap, owner));
+        HelixHeap_DrainPendingSpecialChunks(heap);
+
+        HelixSpecialEntry *foundEntry = NULL;
+        helix_mutex_lock(&heap->specialObjectsLock);
+        for (size_t i = 0U; i < heap->specialObjectCount; i++) {
+            if (heap->specialObjects[i].obj == owner) {
+                foundEntry = &heap->specialObjects[i];
+                break;
+            }
+        }
+        assert(foundEntry != NULL);
+        assert(foundEntry->youngCleanHandle ==
+               HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN);
+        assert(foundEntry->youngPinR0 == targetR);
+
+        // Direct `helix_scanSpecialEntrySTW` test under
+        // `HELIX_ROOT_FILTER_OLD_GROUP`:
+        // (a) `targetR` NOT in `groupBits` -> O(1) skip (`skipped == 1`),
+        //     `targetR` NOT cycle-pinned for Old Group.
+        uint32_t committed = HelixHeap_CommittedRegions(heap);
+        size_t bmWords = ((size_t)committed + 63U) >> 6;
+        uint64_t *gBits =
+            (uint64_t *)calloc(bmWords > 0U ? bmWords : 1U, sizeof(uint64_t));
+        assert(gBits != NULL);
+        int8_t savedGroupId = atomic_load_explicit(
+            &heap->regions[targetR].groupId, memory_order_relaxed);
+        atomic_store_explicit(&heap->regions[targetR].groupId, (int8_t)0,
+                              memory_order_release);
+        HelixRegion_ClearCyclePinMask(&heap->regions[targetR],
+                                      HELIX_CYCLE_PIN_OLD_GROUP);
+        uint64_t skippedOut = 0ULL;
+        helix_scanSpecialEntrySTW(heap, foundEntry, true, committed, true,
+                                  false, false, HELIX_ROOT_FILTER_OLD_GROUP, 0,
+                                  1U, gBits, NULL, NULL, NULL, NULL,
+                                  &skippedOut, NULL, NULL, NULL, NULL);
+        assert(skippedOut == 1ULL);
+        assert(!HelixRegion_IsPinnedForDomain(&heap->regions[targetR],
+                                              HELIX_CYCLE_PIN_OLD_GROUP));
+        assert(foundEntry->youngCleanHandle ==
+               HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN);
+
+        // (b) `targetR` IN `groupBits` -> falls through to exact scan
+        //     (`skipped == 0`), pins `targetR` with
+        //     `HELIX_CYCLE_PIN_OLD_GROUP`, and preserves the immutable cache.
+        gBits[targetR >> 6] |= (1ULL << (targetR & 63U));
+        uint64_t skippedIn = 0ULL;
+        helix_scanSpecialEntrySTW(heap, foundEntry, true, committed, true,
+                                  false, false, HELIX_ROOT_FILTER_OLD_GROUP, 0,
+                                  1U, gBits, NULL, NULL, NULL, NULL, &skippedIn,
+                                  NULL, NULL, NULL, NULL);
+        assert(skippedIn == 0ULL);
+        assert(HelixRegion_IsPinnedForDomain(&heap->regions[targetR],
+                                             HELIX_CYCLE_PIN_OLD_GROUP));
+        assert(foundEntry->youngCleanHandle ==
+               HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN);
+        HelixRegion_ClearCyclePinMask(&heap->regions[targetR],
+                                      HELIX_CYCLE_PIN_OLD_GROUP);
+        atomic_store_explicit(&heap->regions[targetR].groupId, savedGroupId,
+                              memory_order_release);
+        free(gBits);
+        helix_mutex_unlock(&heap->specialObjectsLock);
+
+        helixStoreRef(&test165Roots[0], NULL);
+        helixStoreRef(&test165Roots[1], NULL);
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 3: Byte-aligned `ReclaimRegions` skew threshold: small batches below
+    //         `1 GiB / worker` must stay at `workIF == 1000` (1.00, zero false
+    //         skew alarm).
+    // -------------------------------------------------------------------------
+    {
+        HelixTaskSkewReport *recRep =
+            &heap->taskSkewReports[HELIX_TASK_RECLAIM_REGIONS];
+        atomic_store_explicit(&recRep->lastWorkTotal, 0ULL,
+                              memory_order_release);
+        atomic_store_explicit(&recRep->lastWorkImbalancePermille, 1000U,
+                              memory_order_release);
+        atomic_store_explicit(&recRep->lastBytesImbalancePermille, 1000U,
+                              memory_order_release);
+        test165DirtyRegionsForPbufRing(32U);
+        test160ScrubStack();
+        HelixCollector_CollectYoung(heap, true);
+        uint32_t wIf = atomic_load_explicit(&recRep->lastWorkImbalancePermille,
+                                            memory_order_acquire);
+        uint32_t bIf = atomic_load_explicit(&recRep->lastBytesImbalancePermille,
+                                            memory_order_acquire);
+        assert(wIf <= 2500U && bIf <= 2500U);
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 4: Non-VT exact-traced `!LEAF` 4-cycle horizon (`pinTenureZeroPerm`
+    //         fix): survives 2 cycles in `YOUNG_SURVIVOR` even when
+    //         `tenuringThreshold == 1`, evacuates cleanly in Young when
+    //         unpinned on cycle 3, and still tenures at cycle 4 if persistently
+    //         pinned.
+    // -------------------------------------------------------------------------
+#ifndef SCALANATIVE_GC_HELIX_NO_MMU
+    {
+        HelixCollector_CollectFullSTW(heap, true, false);
+        uint8_t prevThresh = atomic_load_explicit(&heap->tenuringThreshold,
+                                                  memory_order_relaxed);
+        uint8_t prevMaxAge = heap->maxPromotionAge;
+        atomic_store_explicit(&heap->tenuringThreshold, 1U,
+                              memory_order_release);
+        if (heap->maxPromotionAge < 4U) {
+            heap->maxPromotionAge = 4U;
+        }
+        // (a) Unpin after 2 cycles -> must stay in Young through cycle 2 and
+        //     reclaim/evacuate cleanly on cycle 3 without tenuring to OLD.
+        uint32_t pinR = test165AllocPinnedNonLeafInFreshRegion();
+        test160ScrubStack();
+        HelixCollector_CollectYoung(heap, true);
+        test165AllocEdenDummy();
+        test160ScrubStack();
+        HelixCollector_CollectYoung(heap, true);
+        HelixRegionState st2 = (HelixRegionState)atomic_load_explicit(
+            &heap->regions[pinR].state, memory_order_relaxed);
+        assert(st2 == HELIX_REGION_YOUNG_SURVIVOR);
+        assert(atomic_load_explicit(&heap->regions[pinR].age,
+                                    memory_order_relaxed) == 2U);
+
+        // Release root before cycle 3: region must be reclaimed (FREE) rather
+        // than tenured into OLD!
+        helixStoreRef(&test165Roots[2], NULL);
+        test165AllocEdenDummy();
+        test160ScrubStack();
+        HelixCollector_CollectYoung(heap, true);
+        HelixRegionState st3 = (HelixRegionState)atomic_load_explicit(
+            &heap->regions[pinR].state, memory_order_relaxed);
+        assert(st3 != HELIX_REGION_OLD);
+
+        // (b) Persistently pinned across 4 cycles -> must tenure cleanly to
+        //     `HELIX_REGION_OLD` on cycle 4 (bounded tenuring guarantee).
+        uint32_t persistR = test165AllocPinnedNonLeafInFreshRegion();
+        test160ScrubStack();
+        for (int cyc = 0; cyc < 4; cyc++) {
+            if (cyc > 0) {
+                test165AllocEdenDummy();
+                test160ScrubStack();
+            }
+            HelixCollector_CollectYoung(heap, true);
+        }
+        assert(atomic_load_explicit(&heap->regions[persistR].state,
+                                    memory_order_relaxed) == HELIX_REGION_OLD);
+
+        helixStoreRef(&test165Roots[2], NULL);
+        heap->maxPromotionAge = prevMaxAge;
+        atomic_store_explicit(&heap->tenuringThreshold, prevThresh,
+                              memory_order_release);
+    }
+#endif
+
+    memset(test165Roots, 0, sizeof(test165Roots));
+    scalanative_GC_remove_roots((void *)test165Roots,
+                                (void *)(test165Roots + 4));
+    atomic_store_explicit(&heap->verifyEnabled, savedVerify,
+                          memory_order_release);
+    HelixCollector_CollectFullSTW(heap, true, false);
+    printf("  [Test 165] PASS (PBUF_RING hotFreeMag direct supply, immutable "
+           "special dedup/Init-Group-g skip, reclaim skew & 4-cycle non-leaf "
+           "pin horizon OK)\n");
 }

@@ -428,15 +428,7 @@ void HelixVerify_ReleaseOrQuarantineBatch(HelixHeap *heap, const uint32_t *ids,
             (heap->reclaimingDeferredCount >= count)
                 ? (heap->reclaimingDeferredCount - count)
                 : 0U;
-        for (uint32_t k = 0U; k < count; k++) {
-            uint32_t rId = ids[k];
-            HelixRegion *r = &heap->regions[rId];
-            atomic_store_explicit(&r->state, HELIX_REGION_FREE,
-                                  memory_order_release);
-            helixFreeBitmapAddLocked(heap, rId);
-        }
-        atomic_fetch_add_explicit(&heap->freeRegionCount, count,
-                                  memory_order_release);
+        HelixHeap_ReleaseFreeRegionsBatchLocked(heap, ids, count, count >= 2U);
         atomic_fetch_add_explicit(&heap->reclaimProgressEpoch, (uint64_t)count,
                                   memory_order_release);
         mutex_unlock(&heap->regionLock);
@@ -1384,8 +1376,33 @@ HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             regErr = "hotFreeMag.count != occupied slot count";
             regErrA = magReported;
             regErrB = hotMagOccupied;
-        } else if (regErr == NULL && phase == HELIX_VERIFY_FULL_STW &&
-                   hotMagOccupied != 0U) {
+        } else if (regErr == NULL && heap->numaNodeCount <= 1U) {
+            uint32_t magHead = atomic_load_explicit(&heap->hotFreeMag.head,
+                                                    memory_order_acquire);
+            uint32_t magTail = atomic_load_explicit(&heap->hotFreeMag.tail,
+                                                    memory_order_acquire);
+            uint32_t ringSpan = magTail - magHead;
+            if (ringSpan != magReported) {
+                regErr = "hotFreeMag single-NUMA (tail - head) != count";
+                regErrA = ringSpan;
+                regErrB = magReported;
+            } else {
+                for (uint32_t k = 0U; k < ringSpan; k++) {
+                    uint32_t s = (magHead + k) & HELIX_HOT_FREE_MAG_MASK;
+                    if (atomic_load_explicit(&heap->hotFreeMag.slots[s],
+                                             memory_order_acquire) ==
+                        UINT32_MAX) {
+                        regErr = "hotFreeMag single-NUMA active ring slot is "
+                                 "empty";
+                        regErrA = s;
+                        regErrB = magHead;
+                        break;
+                    }
+                }
+            }
+        }
+        if (regErr == NULL && phase == HELIX_VERIFY_FULL_STW &&
+            hotMagOccupied != 0U) {
             regErr = "Full STW left non-empty hotFreeMag";
             regErrA = hotMagOccupied;
             regErrB = 0U;

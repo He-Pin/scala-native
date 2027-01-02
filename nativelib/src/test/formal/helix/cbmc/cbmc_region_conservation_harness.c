@@ -66,6 +66,8 @@ typedef struct CbmcRegionMachine {
     uint8_t recOwner[CBMC_MAX_REGIONS];
     uint8_t inHotMag[CBMC_MAX_REGIONS];
     uint32_t hotMagSlots[CBMC_HOT_MAG_CAP];
+    uint32_t hotMagHead;
+    uint32_t hotMagTail;
     uint32_t hotMagCount;
     uint32_t *quarantineRing;
     uint32_t quarantineHead;
@@ -179,6 +181,7 @@ static void checkConservationAndOrphans(const CbmcRegionMachine *m) {
     // Every occupied hotFreeMag slot must reference a distinct FREE region
     // marked `inHotMag == 1` and strictly `< committed`.
 #if HELIX_CBMC_CONSERVATION_MODE == 3
+    assert((uint32_t)(m->hotMagTail - m->hotMagHead) == m->hotMagCount);
     uint32_t magSlotsSeen = 0U;
     for (uint32_t s = 0U; s < CBMC_HOT_MAG_CAP; s++) {
         uint32_t rid = m->hotMagSlots[s];
@@ -195,6 +198,10 @@ static void checkConservationAndOrphans(const CbmcRegionMachine *m) {
         magSlotsSeen++;
     }
     assert(magSlotsSeen == m->hotMagCount);
+    for (uint32_t k = 0U; k < m->hotMagCount; k++) {
+        uint32_t s = (m->hotMagHead + k) & (CBMC_HOT_MAG_CAP - 1U);
+        assert(m->hotMagSlots[s] != UINT32_MAX);
+    }
 #endif
 
     // Every quarantine ring entry must reference a distinct RECLAIMING region
@@ -242,6 +249,8 @@ static void drainHotMagLocked(CbmcRegionMachine *m) {
             m->inHotMag[rid] = 0U;
         }
     }
+    m->hotMagHead = 0U;
+    m->hotMagTail = 0U;
     m->hotMagCount = 0U;
 }
 
@@ -266,6 +275,8 @@ int main(void) {
     for (uint32_t s = 0U; s < CBMC_HOT_MAG_CAP; s++) {
         m.hotMagSlots[s] = UINT32_MAX;
     }
+    m.hotMagHead = 0U;
+    m.hotMagTail = 0U;
     m.hotMagCount = 0U;
 
     uint32_t initComm = nondet_uint32();
@@ -330,7 +341,10 @@ int main(void) {
             m.freeCount++;
 #if HELIX_CBMC_CONSERVATION_MODE == 3
             if (m.hotMagCount < CBMC_HOT_MAG_CAP && nondet_bool()) {
-                m.hotMagSlots[m.hotMagCount++] = i;
+                uint32_t idx = m.hotMagTail & (CBMC_HOT_MAG_CAP - 1U);
+                m.hotMagSlots[idx] = i;
+                m.hotMagTail++;
+                m.hotMagCount++;
                 m.inHotMag[i] = 1U;
             }
 #endif
@@ -675,25 +689,38 @@ int main(void) {
                 }
             }
         } else if (op == 2U && r < m.committed) {
-            // HOT_MAG_STAGE: move FREE region from freeHotBitmap -> hotFreeMag
-            // (preserving `freeCount`, incrementing `hotMagCount`).
-            if (atomic_load_explicit(&m.regions[r].state,
-                                     memory_order_relaxed) ==
-                    HELIX_REGION_FREE &&
-                m.inHotMag[r] == 0U && m.hotMagCount < CBMC_HOT_MAG_CAP) {
-                uint32_t dst = (m.hotMagSlots[0] == UINT32_MAX) ? 0U : 1U;
-                if (m.hotMagSlots[dst] == UINT32_MAX) {
-                    m.hotMagSlots[dst] = r;
-                    m.inHotMag[r] = 1U;
-                    m.hotMagCount++;
-                }
+            // HOT_MAG_STAGE / DIRECT_RECLAIM_SUPPLY: move FREE region from
+            // freeHotBitmap -> hotFreeMag ring OR directly supply a deferred
+            // RECLAIMING region into the `PBUF_RING` ring on release.
+            int st =
+                atomic_load_explicit(&m.regions[r].state, memory_order_relaxed);
+            uint32_t idx = m.hotMagTail & (CBMC_HOT_MAG_CAP - 1U);
+            if (st == HELIX_REGION_FREE && m.inHotMag[r] == 0U &&
+                m.hotMagCount < CBMC_HOT_MAG_CAP &&
+                m.hotMagSlots[idx] == UINT32_MAX) {
+                m.hotMagSlots[idx] = r;
+                m.inHotMag[r] = 1U;
+                m.hotMagTail++;
+                m.hotMagCount++;
+            } else if (st == HELIX_REGION_RECLAIMING &&
+                       m.recOwner[r] == CBMC_REC_DEFERRED &&
+                       m.hotMagCount < CBMC_HOT_MAG_CAP &&
+                       m.hotMagSlots[idx] == UINT32_MAX) {
+                m.deferredCount--;
+                resetToFreeLocked(&m, r);
+                m.hotMagSlots[idx] = r;
+                m.inHotMag[r] = 1U;
+                m.hotMagTail++;
+                m.hotMagCount++;
             }
         } else if (op == 3U) {
-            // HOT_MAG_LOCKFREE_POP: claim staged region lock-free -> YOUNG/OLD
-            uint32_t slot = r & 1U;
-            uint32_t id = m.hotMagSlots[slot];
-            if (id != UINT32_MAX) {
+            // HOT_MAG_LOCKFREE_POP: wait-free O(1) ring head pop -> YOUNG/OLD
+            if (m.hotMagCount > 0U) {
+                uint32_t slot = m.hotMagHead & (CBMC_HOT_MAG_CAP - 1U);
+                uint32_t id = m.hotMagSlots[slot];
+                assert(id != UINT32_MAX);
                 m.hotMagSlots[slot] = UINT32_MAX;
+                m.hotMagHead++;
                 m.inHotMag[id] = 0U;
                 m.hotMagCount--;
                 m.freeCount--;
