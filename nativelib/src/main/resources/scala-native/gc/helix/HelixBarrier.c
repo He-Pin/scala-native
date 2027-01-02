@@ -115,6 +115,26 @@ void HelixBarrier_FlushAllMutatorOldLvb(HelixHeap *heap) {
     }
 }
 
+void HelixBarrier_FlushMutatorYoungLvb(HelixHeap *heap,
+                                       MutatorThread *mutator) {
+    if (mutator == NULL || mutator->youngLvbBuf.count == 0U)
+        return;
+    if (heap == NULL || !heap->initialized) {
+        mutator->youngLvbBuf.count = 0U;
+        return;
+    }
+    size_t cnt = mutator->youngLvbBuf.count;
+    mutator->youngLvbBuf.count = 0U;
+    HelixWorkQueue_PushItems(&heap->youngWorkQueue, mutator->youngLvbBuf.items,
+                             cnt);
+}
+
+void HelixBarrier_FlushAllMutatorYoungLvb(HelixHeap *heap) {
+    HelixMutatorThreads_ForEach(thread) {
+        HelixBarrier_FlushMutatorYoungLvb(heap, thread);
+    }
+}
+
 static inline bool helixSatbOldAlreadyMarked(HelixHeap *heap, uintptr_t addr,
                                              uint32_t rIdx) {
     // Only pre-TAMS OLD regions outside any active CSet can short-circuit:

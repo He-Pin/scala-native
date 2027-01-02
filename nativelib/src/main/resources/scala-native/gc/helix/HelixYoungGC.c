@@ -2249,6 +2249,7 @@ static void drainYoungWindowBInStw(HelixHeap *heap, uint32_t *outWorkers,
     uint32_t maxWorkers = 0U;
     size_t totalChunks = 0U;
     for (;;) {
+        HelixBarrier_FlushAllMutatorYoungLvb(heap);
         bool hasDeque = (heap->youngWorkDeque != NULL &&
                          HelixChunkDequePool_HasWork(heap->youngWorkDeque));
         if (UNLIKELY(hasDeque)) {

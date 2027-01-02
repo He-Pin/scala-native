@@ -581,7 +581,28 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                 if (youngCtx != NULL && youngCtx->youngStack != NULL) {
                     HelixLocalStack_Push(youngCtx->youngStack, yItem);
                 } else {
-                    HelixWorkQueue_PushItems(&heap->youngWorkQueue, &yItem, 1);
+                    MutatorThread *self = currentMutatorThread;
+                    // Batch small (<= 64 KiB) mutator Young LVB copies in
+                    // cold-tail `self->youngLvbBuf[32]` so full batches publish
+                    // lock-free into `youngWorkQueue`'s 4 MPSC stripes with
+                    // zero global `pushLock` mutex contention; push large
+                    // (> 64 KiB) pointer arrays directly for immediate worker
+                    // bisection outside STW.
+                    if (self != NULL && size <= (64U * 1024U)) {
+                        if (UNLIKELY(self->youngLvbBuf.count >=
+                                     HELIX_YOUNG_LVB_BUF_CAPACITY)) {
+                            HelixBarrier_FlushMutatorYoungLvb(heap, self);
+                        }
+                        self->youngLvbBuf.items[self->youngLvbBuf.count++] =
+                            yItem;
+                        if (UNLIKELY(self->youngLvbBuf.count >=
+                                     HELIX_YOUNG_LVB_BUF_CAPACITY)) {
+                            HelixBarrier_FlushMutatorYoungLvb(heap, self);
+                        }
+                    } else {
+                        HelixWorkQueue_PushItems(&heap->youngWorkQueue, &yItem,
+                                                 1);
+                    }
                 }
                 if (UNLIKELY(helix_shouldDeferReferenceKind(
                         heap, Rtti_ReferenceKind(rtti)))) {
@@ -691,6 +712,17 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                                       : (void *)copy;
                     if (youngCtx != NULL && youngCtx->youngStack != NULL) {
                         HelixLocalStack_Push(youngCtx->youngStack, yItem);
+                    } else if (self != NULL && size <= (64U * 1024U)) {
+                        if (UNLIKELY(self->youngLvbBuf.count >=
+                                     HELIX_YOUNG_LVB_BUF_CAPACITY)) {
+                            HelixBarrier_FlushMutatorYoungLvb(heap, self);
+                        }
+                        self->youngLvbBuf.items[self->youngLvbBuf.count++] =
+                            yItem;
+                        if (UNLIKELY(self->youngLvbBuf.count >=
+                                     HELIX_YOUNG_LVB_BUF_CAPACITY)) {
+                            HelixBarrier_FlushMutatorYoungLvb(heap, self);
+                        }
                     } else {
                         HelixWorkQueue_PushItems(&heap->youngWorkQueue, &yItem,
                                                  1);

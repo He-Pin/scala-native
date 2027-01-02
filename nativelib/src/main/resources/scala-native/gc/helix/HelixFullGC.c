@@ -632,6 +632,7 @@ collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator, bool clearSoftRefs,
         HelixMutatorThread_RetireBuffersEx(t, false);
         HelixBarrier_FlushMutatorSatb(heap, t);
         t->oldLvbBuf.count = 0U;
+        t->youngLvbBuf.count = 0U;
     }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixActivePool_ResetSlots(&heap->activeYoungLeafPool);

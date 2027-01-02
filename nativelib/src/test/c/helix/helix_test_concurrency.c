@@ -3652,6 +3652,7 @@ NOINLINE void test_pointer_free_leaf_bypass(void) {
     uint32_t oldCopyR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)leafCopy);
     assert(atomic_load_explicit(&helixHeap.regions[oldCopyR].state,
                                 memory_order_acquire) == HELIX_REGION_OLD);
+    assert(currentMutatorThread->youngLvbBuf.count == 0U);
     assert(HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
     size_t copySz = HelixObject_SizeFromHeader(
         leafCopy, HelixObject_LoadHeaderAcquire(leafCopy));
@@ -3668,23 +3669,28 @@ NOINLINE void test_pointer_free_leaf_bypass(void) {
     }
 
     // 2b. Young promotion of pointer-free value class (`emptyObjRtti`): must
-    // also skip youngWorkQueue and skip dirtying cardTable in its Old copy
-    // region.
+    // also skip youngLvbBuf/youngWorkQueue and skip dirtying cardTable in its
+    // Old copy region.
     Object *leafValCopy =
         HelixCollector_EvacuateObject(&helixHeap, leafVal, NULL, NULL);
     assert(leafValCopy != leafVal);
+    assert(currentMutatorThread->youngLvbBuf.count == 0U);
     assert(HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
     assert(helixHeap.cardTable[HelixHeap_CardIndex(
                &helixHeap, (uintptr_t)leafValCopy)] == 0);
 
     // 3. Young promotion of TestRawPtrHolder (section-2 raw Ptr) and TestNode
-    // (pure managed refs): BOTH must enqueue onto youngWorkQueue. The raw-ptr
-    // holder conservatively dirties cardTable immediately, while the pure
-    // managed-ref TestNode defers precise card dirtying to Step 2 so clean
-    // promotions incur zero post-promotion card-scan storm.
+    // (pure managed refs): BOTH must buffer in youngLvbBuf and flush onto
+    // youngWorkQueue. The raw-ptr holder conservatively dirties cardTable
+    // immediately, while the pure managed-ref TestNode defers precise card
+    // dirtying to Step 2 so clean promotions incur zero post-promotion
+    // card-scan storm.
     Object *rawCopy = HelixCollector_EvacuateObject(
         &helixHeap, (Object *)rawHolder, NULL, NULL);
     assert(rawCopy != (Object *)rawHolder);
+    assert(currentMutatorThread->youngLvbBuf.count == 1U);
+    HelixBarrier_FlushMutatorYoungLvb(&helixHeap, currentMutatorThread);
+    assert(currentMutatorThread->youngLvbBuf.count == 0U);
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
     assert(helixHeap.cardTable[HelixHeap_CardIndex(&helixHeap,
                                                    (uintptr_t)rawCopy)] == 1);
@@ -3693,6 +3699,9 @@ NOINLINE void test_pointer_free_leaf_bypass(void) {
     Object *nodeCopy = HelixCollector_EvacuateObject(
         &helixHeap, (Object *)refNode, NULL, NULL);
     assert(nodeCopy != (Object *)refNode);
+    assert(currentMutatorThread->youngLvbBuf.count == 1U);
+    HelixBarrier_FlushMutatorYoungLvb(&helixHeap, currentMutatorThread);
+    assert(currentMutatorThread->youngLvbBuf.count == 0U);
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
     assert(helixHeap.cardTable[HelixHeap_CardIndex(&helixHeap,
                                                    (uintptr_t)nodeCopy)] == 0);
@@ -4216,6 +4225,7 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
     // evacuating oldWeak enqueues onto BOTH oldLvbCopyQueue AND youngWorkQueue
     // (single-enqueue dedup: Step 2 drains youngWorkQueue and enqueues
     // oldWeakCopy onto youngWeakRefQueue once) and dirties cardTable!
+    HelixBarrier_FlushMutatorYoungLvb(&helixHeap, currentMutatorThread);
     HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
     HelixWorkQueue_Clear(&helixHeap.youngWeakRefQueue);
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, currentMutatorThread);
@@ -4224,6 +4234,7 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
         &helixHeap, (Object *)oldWeak, NULL, NULL);
     assert(oldWeakCopy != (Object *)oldWeak);
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, currentMutatorThread);
+    HelixBarrier_FlushMutatorYoungLvb(&helixHeap, currentMutatorThread);
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.oldLvbCopyQueue));
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
     assert(HelixWorkQueue_IsEmpty(&helixHeap.youngWeakRefQueue));
@@ -4233,6 +4244,7 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
     assert(HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWeakRefQueue));
 
+    HelixBarrier_FlushMutatorYoungLvb(&helixHeap, currentMutatorThread);
     HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
     HelixWorkQueue_Clear(&helixHeap.youngWeakRefQueue);
     HelixWorkQueue_Clear(&helixHeap.oldLvbCopyQueue);
@@ -4243,6 +4255,7 @@ NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
     ArrayHeader *copyBigArr = (ArrayHeader *)HelixCollector_EvacuateObject(
         &helixHeap, (Object *)oldBigArr, NULL, NULL);
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, currentMutatorThread);
+    HelixBarrier_FlushMutatorYoungLvb(&helixHeap, currentMutatorThread);
     HelixWorkQueue_Clear(&helixHeap.oldLvbCopyQueue);
     assert(copyBigArr != oldBigArr);
     size_t srcCard17 =

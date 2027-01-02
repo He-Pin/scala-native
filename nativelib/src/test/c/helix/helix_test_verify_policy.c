@@ -5201,7 +5201,9 @@ static NOINLINE void test91RunLockWordBoundary(HelixHeap *heap) {
         verifyNode((const TestNode *)copyObj, 910002ULL);
 
         // Drain the synthetic verified-copy work item pushed by
-        // `EvacuateObjectVerifiedEx` and restore `src` cleanly inside quiesce.
+        // `EvacuateObjectVerifiedEx` (buffered in `youngLvbBuf`) and restore
+        // `src` cleanly inside quiesce.
+        HelixBarrier_FlushMutatorYoungLvb(heap, currentMutatorThread);
         HelixWorkChunk *ch = HelixWorkQueue_PopChunk(&heap->youngWorkQueue);
         assert(ch != NULL && ch->count == 1U);
         assert((Object *)((uintptr_t)ch->items[0] & ~(uintptr_t)1U) == copyObj);
@@ -27643,6 +27645,39 @@ void test_after_fork_young_pin_bm_dirty_and_window_b_weak_slots(void) {
                               savedCooldown, memory_order_release);
     }
 
+    // 5. Unit check for lock-free `HelixArraySliceQueue` Vyukov MPMC ring +
+    //    lossless overflow fallback.
+    {
+        HelixArraySliceQueue q;
+        HelixArraySliceQueue_Init(&q);
+        const size_t totalSlices = HELIX_ARRAY_SLICE_RING_CAP + 40U;
+        for (size_t i = 0U; i < totalSlices; i++) {
+            HelixArraySlice s;
+            s.array = (void *)(uintptr_t)(0x10000U + (i << 4));
+            s.startIdx = (uint32_t)i;
+            s.endIdx = (uint32_t)(i + 1U);
+            s.srcRegion = (uint32_t)(i & 15U);
+            s.flags = HELIX_ARRAY_SLICE_FLAG_VERIFIED;
+            HelixArraySliceQueue_Push(&q, s);
+        }
+        assert(!HelixArraySliceQueue_IsEmpty(&q));
+        size_t seen = 0U;
+        uint64_t sumStart = 0ULL;
+        HelixArraySlice out;
+        while (HelixArraySliceQueue_Pop(&q, &out)) {
+            assert(out.endIdx == out.startIdx + 1U);
+            assert(out.srcRegion == (out.startIdx & 15U));
+            assert(out.flags == HELIX_ARRAY_SLICE_FLAG_VERIFIED);
+            sumStart += (uint64_t)out.startIdx;
+            seen++;
+        }
+        assert(seen == totalSlices);
+        assert(sumStart ==
+               ((uint64_t)totalSlices * (uint64_t)(totalSlices - 1U)) / 2ULL);
+        assert(HelixArraySliceQueue_IsEmpty(&q));
+        HelixArraySliceQueue_Destroy(&q);
+    }
+
     scalanative_GC_remove_roots((void *)&test163PinnedRootWord2,
                                 (void *)(&test163PinnedRootWord2 + 1));
     scalanative_GC_remove_roots((void *)&test163PinnedRootWord,
@@ -27656,6 +27691,6 @@ void test_after_fork_young_pin_bm_dirty_and_window_b_weak_slots(void) {
                           memory_order_release);
     HelixCollector_CollectFullSTW(heap, true, false);
     printf("  [Test 163] PASS (AfterForkChild YOUNG_PIN_BM_DIRTY clear, Phase "
-           "F2a pruned WeakSlot/Verify, Window-B WeakSlot safety & Humongous "
-           "YOUNG_EAGER pin_raw_ptr Dekker OK)\n");
+           "F2a pruned WeakSlot/Verify, Window-B WeakSlot safety, Humongous "
+           "YOUNG_EAGER pin_raw_ptr Dekker & ArraySliceQueue MPMC ring OK)\n");
 }

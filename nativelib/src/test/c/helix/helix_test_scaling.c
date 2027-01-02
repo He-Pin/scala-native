@@ -4267,6 +4267,8 @@ NOINLINE void test_verified_evac_live_old_filter_and_fixed_cap_decay(void) {
     Object *evacUnver = HelixCollector_EvacuateObject(
         &helixHeap, (Object *)csetProbe, NULL, NULL);
     assert(evacUnver != (Object *)csetProbe);
+    assert(currentMutatorThread->youngLvbBuf.count == 1U);
+    HelixBarrier_FlushMutatorYoungLvb(&helixHeap, currentMutatorThread);
     HelixWorkChunk *ch1 = HelixWorkQueue_PopChunk(&helixHeap.youngWorkQueue);
     assert(ch1 != NULL && ch1->count == 1U);
     assert(((uintptr_t)ch1->items[0] & (uintptr_t)1U) == 0U);
@@ -4276,6 +4278,8 @@ NOINLINE void test_verified_evac_live_old_filter_and_fixed_cap_decay(void) {
     Object *evacVer = HelixCollector_EvacuateObjectVerified(
         &helixHeap, (Object *)csetProbe2, NULL, NULL);
     assert(evacVer != (Object *)csetProbe2);
+    assert(currentMutatorThread->youngLvbBuf.count == 1U);
+    HelixBarrier_FlushMutatorYoungLvb(&helixHeap, currentMutatorThread);
     HelixWorkChunk *ch2 = HelixWorkQueue_PopChunk(&helixHeap.youngWorkQueue);
     assert(ch2 != NULL && ch2->count == 1U);
     assert(((uintptr_t)ch2->items[0] & (uintptr_t)1U) == (uintptr_t)1U);

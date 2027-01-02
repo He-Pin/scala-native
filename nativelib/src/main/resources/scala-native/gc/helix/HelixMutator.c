@@ -144,6 +144,7 @@ void HelixMutatorThreads_AfterForkChild(void) {
         atomic_store_explicit(&self->satbHasPending, 0U, memory_order_relaxed);
         atomic_store_explicit(&self->satbAckEpoch, 0U, memory_order_relaxed);
         self->oldLvbBuf.count = 0;
+        self->youngLvbBuf.count = 0;
         self->specialSpareChunk = NULL;
         self->tlabSampleEnd = 0U;
         self->tlabSampleLastCursor = 0U;
@@ -985,6 +986,7 @@ void HelixMutatorThread_Delete(MutatorThread *self) {
     HelixMutatorThread_RetireLeafTlab(self);
     HelixBarrier_FlushMutatorSatb(&helixHeap, self);
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, self);
+    HelixBarrier_FlushMutatorYoungLvb(&helixHeap, self);
     HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     HelixMutatorThread_RemoveFromList(self);
     if (currentMutatorThread == self) {
@@ -1056,6 +1058,17 @@ NOINLINE void HelixMutatorThread_PreFlushSatbSlow(MutatorThread *self) {
     }
 }
 
+NOINLINE void HelixMutatorThread_PreFlushYoungLvbSlow(MutatorThread *self) {
+    if (UNLIKELY(self != NULL && self->youngLvbBuf.count > 0U &&
+                 helixHeap.initialized &&
+                 atomic_load_explicit(&self->state, memory_order_relaxed) ==
+                     GC_MutatorThreadState_Managed &&
+                 !atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                       memory_order_relaxed))) {
+        HelixBarrier_FlushMutatorYoungLvb(&helixHeap, self);
+    }
+}
+
 NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     if (self == NULL)
         return;
@@ -1066,6 +1079,7 @@ NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     // preserving Unmanaged pre-flush visibility whenever buffered SATB items
     // exist.
     HelixMutatorThread_PreFlushSatb(self);
+    HelixMutatorThread_PreFlushYoungLvb(self);
     intptr_t top = helixApproximateStackTop();
     HelixMutatorThread_CaptureAsanFakeStack(self);
     atomic_store_explicit(&self->stackTop, top, memory_order_release);
@@ -1083,6 +1097,7 @@ void HelixMutatorThread_ReturnToHost(MutatorThread *self) {
         return;
     HelixBarrier_FlushMutatorSatb(&helixHeap, self);
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, self);
+    HelixBarrier_FlushMutatorYoungLvb(&helixHeap, self);
     if (helixHeap.initialized && self->specialBufCount > 0U) {
         if (!HelixHeap_RegisterSpecialObjectBatch(
                 &helixHeap, self->specialBuf, self->specialBufCount, false)) {
@@ -1177,6 +1192,7 @@ HELIX_CALLS_CHECKED void HelixMutatorThread_Reap(MutatorThread *thread) {
     HelixMutatorThread_RetireLeafTlab(thread);
     HelixBarrier_FlushMutatorSatb(&helixHeap, thread);
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, thread);
+    HelixBarrier_FlushMutatorYoungLvb(&helixHeap, thread);
     if (helixHeap.initialized && thread->specialBufCount > 0U) {
         // Reaping may run before all live mutators pause at safepoints, so
         // keep `dropResumed = false` and let STW prune resumed entries safely.
