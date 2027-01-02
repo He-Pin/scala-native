@@ -162,7 +162,17 @@ static bool detectStackBounds(void *onStackPointer) {
         // would clobber the RLIMIT_STACK-derived value already set via
         // scalanative_mainThreadMaxStackSize.
         if (!currentThreadInfo.isMainThread) {
-            currentThreadInfo.maxStackSize = size - guardSize;
+            // All of that stack is mapped already. Growing it step by step
+            // would write to each of its pages, and so take memory for them.
+            currentThreadInfo.stackTop =
+                alignToNextPage((char *)stackBottom - (size - guardSize));
+            currentThreadInfo.stackSize =
+                (char *)stackBottom - (char *)currentThreadInfo.stackTop;
+            currentThreadInfo.maxStackSize = currentThreadInfo.stackSize;
+            if (isInRange(onStackPointer, currentThreadInfo.stackTop,
+                          stackBottom)) {
+                return true;
+            }
         }
         if (currentThreadInfo.stackSize > currentThreadInfo.maxStackSize) {
             currentThreadInfo.stackSize = currentThreadInfo.maxStackSize;
