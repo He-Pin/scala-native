@@ -438,6 +438,7 @@ _Static_assert(
 #define HELIX_PLAB_SIZE ((size_t)32 * 1024)
 #define HELIX_SATB_BUFFER_CAPACITY 256
 #define HELIX_OLD_LVB_BUF_CAPACITY 32U
+#define HELIX_YOUNG_LVB_BUF_CAPACITY 32U
 
 // Generational promotion policy: baseline promotion age (and compact-heap cap),
 // plus dynamic tenuring bounds [1..8] for server heaps (> 32 MB, >= 64 regions)

@@ -156,7 +156,11 @@ typedef struct HelixWeakSlotRegion {
 #define HELIX_RECLAIM_LIST_END (UINT32_MAX - 1U)
 #define HELIX_RECLAIM_POP_NONE UINT32_MAX
 #define HELIX_RECLAIM_STREAM_BATCH 16U
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU) || (UINTPTR_MAX == UINT32_MAX)
 #define HELIX_RECLAIM_PARALLEL_BATCH 64U
+#else
+#define HELIX_RECLAIM_PARALLEL_BATCH 256U
+#endif
 // Strict TTSP latency cap (~1-2 us metadata memset) for Managed mutator
 // on-demand single-region reclaim steals.
 #define HELIX_RECLAIM_STEAL_MAX_YOUNG_REGION_SIZE (1024U * 1024U)
@@ -356,7 +360,7 @@ _Static_assert(
     "read-mostly slots[] and stripeCount");
 
 // Bounded lock-free hot DIRTY free-region magazine (`HELIX_HOT_FREE_MAG_CAP`
-// = 16): batch-refilled up to 8 regions per `regionLock` acquisition on large
+// = 32): batch-refilled up to 16 regions per `regionLock` acquisition on large
 // multi-core heaps (`committed >= 64`, `quarantineCap == 0`, `!NO_MMU`) so
 // 16-64 core TLAB/PLAB refills avoid global `regionLock` serialization.
 // Regions in `slots[]` remain `HELIX_REGION_FREE` & `HELIX_REGION_DECAY_DIRTY`
@@ -364,8 +368,8 @@ _Static_assert(
 // claimed. `activePoppers` / `draining` form a strict C11 `seq_cst` Dekker
 // quiescence barrier so `HelixHeap_DrainHotFreeMagLocked` observes zero
 // in-flight pops before contiguous search, decay, Full-STW, or shutdown.
-#define HELIX_HOT_FREE_MAG_CAP 16U
-#define HELIX_HOT_FREE_MAG_REFILL_BATCH 8U
+#define HELIX_HOT_FREE_MAG_CAP 32U
+#define HELIX_HOT_FREE_MAG_REFILL_BATCH 16U
 _Static_assert((HELIX_HOT_FREE_MAG_CAP & (HELIX_HOT_FREE_MAG_CAP - 1U)) == 0U,
                "HELIX_HOT_FREE_MAG_CAP must be a power of two");
 
@@ -3246,6 +3250,8 @@ void HelixHeap_RegisterRawPtrOwnerIfMovable(HelixHeap *heap, Object *obj,
                                             bool useMutatorBuf);
 void HelixHeap_RegisterRawPtrOwnerForOldMark(HelixHeap *heap, Object *obj);
 size_t HelixHeap_FlushAllMutatorSpecialBufsSTW(HelixHeap *heap);
+size_t HelixHeap_FlushAllMutatorSpecialBufsSTWEx(HelixHeap *heap,
+                                                 bool deferHashRebuild);
 void HelixHeap_RebuildSpecialHashLocked(HelixHeap *heap);
 void HelixHeap_RebuildSpecialHashIfNeeded(HelixHeap *heap);
 void HelixHeap_SpecialHashDeleteLocked(HelixHeap *heap, Object *obj);

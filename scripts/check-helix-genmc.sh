@@ -686,6 +686,7 @@ for model in "${PARSED_MODELS[@]}"; do
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_pin_probe_dpor.c (relaxed Dekker transientPin vs csetTable)" "young_pin_probe_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_DEKKER_MODEL=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_pin_probe_dpor.c (missing LEAF WeakRef CAS latch)" "young_pin_probe_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_LEAF_WEAK_LATCH=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_eager_leaf_dpor.c (relaxed Dekker cont-region pin vs csetTable)" "young_eager_leaf_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_DEKKER_MODEL=1
+  register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_eager_leaf_dpor.c (pin_raw_ptr Humongous fast path bypassing Dekker)" "young_eager_leaf_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_PIN_RAW_MODEL=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_pinned_exact_trace_dpor.c (relaxed Dekker non-leaf pin_scoped vs csetTable)" "young_pinned_exact_trace_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_DEKKER_MODEL=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_pinned_exact_trace_dpor.c (missing CAS latch & Phase F2a late rescue)" "young_pinned_exact_trace_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_LATE_RESCUE_MODEL=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_pinned_exact_trace_dpor.c (missing WeakRef transientPin CAS latch)" "young_pinned_exact_trace_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_WEAK_LATCH_MODEL=1
