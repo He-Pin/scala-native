@@ -315,7 +315,7 @@ static bool assistOldMarkSlice(HelixHeap *heap) {
         atomic_load_explicit(&HelixSynchronizer_stopThreads,
                              memory_order_seq_cst)) {
         atomic_fetch_sub_explicit(&heap->oldMarkAssistInFlight, 1,
-                                  memory_order_release);
+                                  memory_order_seq_cst);
         return false;
     }
 
@@ -366,7 +366,7 @@ static bool assistOldMarkSlice(HelixHeap *heap) {
     }
 
     atomic_fetch_sub_explicit(&heap->oldMarkAssistInFlight, 1,
-                              memory_order_release);
+                              memory_order_seq_cst);
     return didWork;
 }
 
@@ -404,7 +404,7 @@ static bool assistOldEvacSlice(HelixHeap *heap) {
              memory_order_acquire) &
          HELIX_EVAC_ACTIVE_OLD) == 0U) {
         atomic_fetch_sub_explicit(&heap->oldEvacAssistInFlight, 1,
-                                  memory_order_release);
+                                  memory_order_seq_cst);
         return false;
     }
 
@@ -523,7 +523,7 @@ static bool assistOldEvacSlice(HelixHeap *heap) {
     }
 
     atomic_fetch_sub_explicit(&heap->oldEvacAssistInFlight, 1,
-                              memory_order_release);
+                              memory_order_seq_cst);
     return didWork;
 }
 
@@ -540,12 +540,12 @@ static bool assistYoungSlice(HelixHeap *heap) {
              memory_order_acquire) &
          HELIX_EVAC_ACTIVE_YOUNG) == 0U) {
         atomic_fetch_sub_explicit(&heap->youngAssistInFlight, 1,
-                                  memory_order_release);
+                                  memory_order_seq_cst);
         return false;
     }
     bool didWork = helix_assistYoungWorkChunk(heap);
     atomic_fetch_sub_explicit(&heap->youngAssistInFlight, 1,
-                              memory_order_release);
+                              memory_order_seq_cst);
     return didWork;
 }
 

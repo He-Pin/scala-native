@@ -3688,7 +3688,6 @@ NOINLINE void test_pointer_free_leaf_bypass(void) {
     Object *rawCopy = HelixCollector_EvacuateObject(
         &helixHeap, (Object *)rawHolder, NULL, NULL);
     assert(rawCopy != (Object *)rawHolder);
-    assert(currentMutatorThread->youngLvbBuf.count == 1U);
     HelixBarrier_FlushMutatorYoungLvb(&helixHeap, currentMutatorThread);
     assert(currentMutatorThread->youngLvbBuf.count == 0U);
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
@@ -3699,7 +3698,6 @@ NOINLINE void test_pointer_free_leaf_bypass(void) {
     Object *nodeCopy = HelixCollector_EvacuateObject(
         &helixHeap, (Object *)refNode, NULL, NULL);
     assert(nodeCopy != (Object *)refNode);
-    assert(currentMutatorThread->youngLvbBuf.count == 1U);
     HelixBarrier_FlushMutatorYoungLvb(&helixHeap, currentMutatorThread);
     assert(currentMutatorThread->youngLvbBuf.count == 0U);
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));

@@ -624,6 +624,8 @@ collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator, bool clearSoftRefs,
     atomic_store_explicit(&heap->phase, HELIX_PHASE_FULL_STW,
                           memory_order_seq_cst);
     helixFullAcquirePinGateWriteSTW(heap);
+    assert(atomic_load_explicit(&heap->unmanagedEvacInFlight,
+                                memory_order_acquire) == 0U);
     MemoryPools_beforeCollection();
     GCHooks_markStarted();
     uint64_t preFullExtBytes =
@@ -636,6 +638,7 @@ collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator, bool clearSoftRefs,
         HelixBarrier_FlushMutatorSatb(heap, t);
         t->oldLvbBuf.count = 0U;
         t->youngLvbBuf.count = 0U;
+        t->lvbPendingMask = 0U;
     }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixActivePool_ResetSlots(&heap->activeYoungLeafPool);

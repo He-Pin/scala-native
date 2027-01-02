@@ -489,6 +489,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"verify_policy",
      "test_after_fork_young_pin_bm_dirty_and_window_b_weak_slots",
      test_after_fork_young_pin_bm_dirty_and_window_b_weak_slots},
+    {"verify_policy",
+     "test_unmanaged_lvb_buffer_safety_stw_stableroot_and_slice_queue",
+     test_unmanaged_lvb_buffer_safety_stw_stableroot_and_slice_queue},
     // Leaves the pacing with other survival rates, so it runs last.
     {"concurrency", "test_young_edge_queue_abort_and_shared_targets",
      test_young_edge_queue_abort_and_shared_targets},

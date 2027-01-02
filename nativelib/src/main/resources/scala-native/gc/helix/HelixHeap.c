@@ -2652,6 +2652,7 @@ HELIX_COLD void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize,
         }
     }
     atomic_init(&heap->fullStwPinGate, 0U);
+    atomic_init(&heap->unmanagedEvacInFlight, 0U);
     atomic_init(&heap->specialPendingHead, NULL);
     atomic_init(&heap->specialDrainStatus, HELIX_SPECIAL_DRAIN_IDLE);
     helix_mutex_init(&heap->specialObjectsLock);
@@ -3593,6 +3594,8 @@ HELIX_COLD void HelixHeap_AfterForkChild(HelixHeap *heap) {
         }
     }
     atomic_store_explicit(&heap->fullStwPinGate, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->unmanagedEvacInFlight, 0U,
+                          memory_order_relaxed);
     helix_mutex_init(&heap->specialObjectsLock);
     // Preserve any parent chunks still queued on `specialPendingHead` without
     // calling free() in the async-signal-safe fork child; reset drain-owner
@@ -4809,19 +4812,26 @@ static void helixHotFreeMagRefillLocked(HelixHeap *heap, uint32_t committed) {
     if (atomic_load_explicit(&mag->draining, memory_order_acquire) != 0U) {
         return;
     }
+    // Scale staged magazine cap continuously with committed region count so
+    // small heaps (e.g. 64m/256m = 256 regions) stage at most 16 regions
+    // (batch 8, preventing contiguous-span starvation in `freeHotBitmap` and
+    // keeping `effMin + batch` tight) while large multi-GB heaps
+    // (`committed >= 512`) use the full 32-slot / 16-batch lock-free refill.
+    uint32_t effCap = (committed >= 512U) ? HELIX_HOT_FREE_MAG_CAP : 16U;
+    uint32_t effBatch = effCap >> 1U;
     uint32_t curMag = atomic_load_explicit(&mag->count, memory_order_acquire);
-    if (curMag >= (HELIX_HOT_FREE_MAG_CAP / 2U)) {
+    if (curMag >= effBatch) {
         return;
     }
     uint32_t remFree =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
     uint32_t effMin = HelixHeap_EffectiveMutatorMinFree(heap);
-    if (remFree <= effMin + HELIX_HOT_FREE_MAG_REFILL_BATCH) {
+    if (remFree <= effMin + effBatch) {
         return;
     }
-    uint32_t surplus = remFree - effMin - HELIX_HOT_FREE_MAG_REFILL_BATCH;
-    uint32_t room = HELIX_HOT_FREE_MAG_CAP - curMag;
-    uint32_t want = HELIX_HOT_FREE_MAG_REFILL_BATCH;
+    uint32_t surplus = remFree - effMin - effBatch;
+    uint32_t room = effCap - curMag;
+    uint32_t want = effBatch;
     if (want > surplus) {
         want = surplus;
     }
@@ -4831,12 +4841,12 @@ static void helixHotFreeMagRefillLocked(HelixHeap *heap, uint32_t committed) {
     uint32_t staged = 0U;
     uint32_t slotScan = 0U;
     for (uint32_t n = 0U; n < want; n++) {
-        while (slotScan < HELIX_HOT_FREE_MAG_CAP &&
+        while (slotScan < effCap &&
                atomic_load_explicit(&mag->slots[slotScan],
                                     memory_order_acquire) != UINT32_MAX) {
             slotScan++;
         }
-        if (slotScan >= HELIX_HOT_FREE_MAG_CAP) {
+        if (slotScan >= effCap) {
             break;
         }
         uint32_t sid = freeHotBitmapPopLowestLocked(heap, committed);
@@ -5884,7 +5894,7 @@ static NOINLINE void helixZeroHumongousSpanUnmanaged(HelixHeap *heap,
     if (selfT != NULL &&
         atomic_load_explicit(&selfT->state, memory_order_relaxed) ==
             GC_MutatorThreadState_Managed) {
-        HelixMutatorThread_PreFlushSatb(selfT);
+        HelixMutatorThread_PreFlushBeforeUnmanaged(selfT);
         SpillCalleeSavedRegisters();
         RegistersCapture(selfT->registersBuffer);
         helixZeroHumongousSpanBoundary(selfT, heap, runStart, span, anyMuzzy);
@@ -8739,7 +8749,7 @@ HELIX_CALLS_CHECKED void HelixHeap_RegisterSpecialObjectFast(
     HelixHeap *heap, struct HelixMutatorThread *self, Object *obj) {
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
         return;
-    if (UNLIKELY(self == NULL)) {
+    if (UNLIKELY(!HelixMutatorThread_CanUseThreadLocalGcBuffers(self))) {
         if (!HelixHeap_RegisterSpecialObjectUnique(heap, obj)) {
             GC_LOG_ERROR("Helix GC: fatal OOM registering special object");
             abort();

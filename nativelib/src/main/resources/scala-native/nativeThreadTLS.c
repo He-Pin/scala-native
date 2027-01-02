@@ -164,14 +164,43 @@ static bool detectStackBounds(void *onStackPointer) {
         if (!currentThreadInfo.isMainThread) {
             // All of that stack is mapped already. Growing it step by step
             // would write to each of its pages, and so take memory for them.
-            currentThreadInfo.stackTop =
-                alignToNextPage((char *)stackBottom - (size - guardSize));
-            currentThreadInfo.stackSize =
-                (char *)stackBottom - (char *)currentThreadInfo.stackTop;
-            currentThreadInfo.maxStackSize = currentThreadInfo.stackSize;
-            if (isInRange(onStackPointer, currentThreadInfo.stackTop,
-                          stackBottom)) {
-                return true;
+            // On glibc >= 2.27 (and musl), `pthread_attr_getstack` already
+            // excludes the guard region from `size`, so `guardSize` may equal
+            // or exceed `size` (e.g. small explicit stack with large guard).
+            // Guard against unsigned underflow (`size > guardSize`) and verify
+            // `isInRange` + `candSize > 0` BEFORE mutating `currentThreadInfo`
+            // so a failed candidate never clobbers `stackSize`/`maxStackSize`.
+            size_t usableSize = (size > guardSize) ? (size - guardSize) : size;
+            void *candTop = alignToNextPage((char *)stackBottom - usableSize);
+            if (isInRange(onStackPointer, candTop, stackBottom)) {
+                size_t candSize =
+                    (size_t)((char *)stackBottom - (char *)candTop);
+                if (candSize > 0) {
+                    currentThreadInfo.stackTop = candTop;
+                    currentThreadInfo.stackSize = candSize;
+                    currentThreadInfo.maxStackSize = candSize;
+                    return true;
+                }
+            }
+            // If `size > guardSize` was trimmed for older glibc < 2.27 compat
+            // yet `onStackPointer` already sits below `candTop` on modern glibc
+            // (where `size` already excluded `guardSize`), retry the full
+            // `[stackTop, stackBottom)` span before falling back.
+            if (usableSize != size) {
+                void *fullTop = alignToNextPage((char *)stackTop);
+                if (isInRange(onStackPointer, fullTop, stackBottom)) {
+                    size_t fullSize =
+                        (size_t)((char *)stackBottom - (char *)fullTop);
+                    if (fullSize > 0) {
+                        currentThreadInfo.stackTop = fullTop;
+                        currentThreadInfo.stackSize = fullSize;
+                        currentThreadInfo.maxStackSize = fullSize;
+                        return true;
+                    }
+                }
+            }
+            if (size > 0 && currentThreadInfo.maxStackSize > size) {
+                currentThreadInfo.maxStackSize = size;
             }
         }
         if (currentThreadInfo.stackSize > currentThreadInfo.maxStackSize) {

@@ -1261,7 +1261,7 @@ static inline bool helix_enterUnmanagedForGcWork(bool callerIsMutator) {
         atomic_load_explicit(&currentMutatorThread->state,
                              memory_order_relaxed) ==
             GC_MutatorThreadState_Managed) {
-        HelixMutatorThread_PreFlushSatb(currentMutatorThread);
+        HelixMutatorThread_PreFlushBeforeUnmanaged(currentMutatorThread);
         HelixMutatorThread_SwitchState(currentMutatorThread,
                                        GC_MutatorThreadState_Unmanaged);
         return true;
