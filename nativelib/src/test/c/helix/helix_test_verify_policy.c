@@ -27694,3 +27694,410 @@ void test_after_fork_young_pin_bm_dirty_and_window_b_weak_slots(void) {
            "F2a pruned WeakSlot/Verify, Window-B WeakSlot safety, Humongous "
            "YOUNG_EAGER pin_raw_ptr Dekker & ArraySliceQueue MPMC ring OK)\n");
 }
+
+// =============================================================================
+// [Test 164] Unmanaged/STW thread-local GC buffer & PLAB safety,
+// `unmanagedEvacInFlight` Dekker quiescence, STW `StableRef` non-stranding,
+// `EnterUnmanaged`/`SafeYieldBackoff` `oldLvbBuf`+`youngLvbBuf` PreFlush, and
+// concurrent `HelixArraySliceQueue` ring + overflow stress.
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test164UnmanagedStressCtx {
+    _Atomic(uintptr_t) targetObf;
+    uintptr_t obfMask;
+    atomic_bool ready;
+    atomic_bool stop;
+    atomic_uint_fast64_t ops;
+} Test164UnmanagedStressCtx;
+
+static void *test164UnmanagedPinStressThread(void *arg) {
+    Test164UnmanagedStressCtx *ctx = (Test164UnmanagedStressCtx *)arg;
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    // Switch to `Unmanaged` while keeping `currentMutatorThread != NULL` (exact
+    // FFI / `@blocking` scenario where STW does not pause this thread).
+    HelixMutatorThread_RetireBuffers(self);
+    HelixMutatorThread_EnterUnmanaged(self);
+    atomic_store_explicit(&ctx->ready, true, memory_order_release);
+
+    uint64_t iters = 0ULL;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        uintptr_t obf =
+            atomic_load_explicit(&ctx->targetObf, memory_order_acquire);
+        if (obf != 0U) {
+            void *p = (void *)(obf ^ ctx->obfMask);
+            void *scoped = scalanative_GC_pin_scoped(p);
+            if (scoped != NULL) {
+                scalanative_GC_unpin_scoped(scoped);
+            }
+            if ((iters & 7U) == 0U) {
+                (void)scalanative_GC_helix_pin_raw_ptr(p);
+            }
+            iters++;
+        } else {
+            Helix_CpuPause();
+        }
+    }
+    atomic_store_explicit(&ctx->ops, iters, memory_order_release);
+    HelixMutatorThread_Admit(self);
+    // Once back in Managed state (synchronized with STW), verify no Unmanaged
+    // call populated thread-local LVB/special buffers or copy PLABs.
+    assert(self->youngLvbBuf.count == 0U);
+    assert(self->oldLvbBuf.count == 0U);
+    assert(self->specialBufCount == 0U);
+    assert(self->lvbPendingMask == 0U);
+    assert(self->oldCopyPlab.regionId == UINT32_MAX);
+    assert(self->oldLeafCopyPlab.regionId == UINT32_MAX);
+    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        assert(self->youngCopyPlabs.byAge[a].regionId == UINT32_MAX);
+    }
+    return NULL;
+}
+
+typedef struct Test164SliceQueueCtx {
+    HelixArraySliceQueue *q;
+    uint32_t baseId;
+    uint32_t count;
+    atomic_uint_fast64_t poppedCount;
+    atomic_uint_fast64_t poppedSum;
+    atomic_bool producersDone;
+} Test164SliceQueueCtx;
+
+static void *test164SliceProducer(void *arg) {
+    Test164SliceQueueCtx *ctx = (Test164SliceQueueCtx *)arg;
+    for (uint32_t i = 0U; i < ctx->count; i++) {
+        uint32_t id = ctx->baseId + i;
+        HelixArraySlice s;
+        s.array = (void *)(uintptr_t)(0x20000U + ((uintptr_t)id << 4));
+        s.startIdx = id;
+        s.endIdx = id + 1U;
+        s.srcRegion = id & 31U;
+        s.flags = HELIX_ARRAY_SLICE_FLAG_VERIFIED;
+        HelixArraySliceQueue_Push(ctx->q, s);
+    }
+    return NULL;
+}
+
+static void *test164SliceConsumer(void *arg) {
+    Test164SliceQueueCtx *ctx = (Test164SliceQueueCtx *)arg;
+    uint64_t localCnt = 0ULL;
+    uint64_t localSum = 0ULL;
+    HelixArraySlice out;
+    for (;;) {
+        if (HelixArraySliceQueue_Pop(ctx->q, &out)) {
+            assert(out.endIdx == out.startIdx + 1U);
+            assert(out.srcRegion == (out.startIdx & 31U));
+            localCnt++;
+            localSum += (uint64_t)out.startIdx;
+            continue;
+        }
+        if (atomic_load_explicit(&ctx->producersDone, memory_order_acquire) &&
+            HelixArraySliceQueue_Count(ctx->q) == 0U) {
+            break;
+        }
+        Helix_CpuPause();
+    }
+    atomic_fetch_add_explicit(&ctx->poppedCount, localCnt,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&ctx->poppedSum, localSum, memory_order_relaxed);
+    return NULL;
+}
+#endif
+
+static HelixAtomicRef_t test164Roots[4];
+
+void test_unmanaged_lvb_buffer_safety_stw_stableroot_and_slice_queue(void) {
+    printf("[Test 164] Unmanaged/STW thread-local GC buffer & PLAB safety, "
+           "StableRef non-stranding, PreFlushOldLvb/YoungLvb & "
+           "ArraySliceQueue stress...\n");
+    HelixHeap *heap = &helixHeap;
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    bool savedVerify =
+        atomic_load_explicit(&heap->verifyEnabled, memory_order_acquire);
+    atomic_store_explicit(&heap->verifyEnabled, true, memory_order_release);
+    memset(test164Roots, 0, sizeof(test164Roots));
+    scalanative_GC_add_roots((void *)test164Roots, (void *)(test164Roots + 4));
+
+    // 1. Direct white-box verification:
+    //    (a) Unmanaged `pin_raw_ptr` & `pin_scoped` on armed `HELIX_CSET_YOUNG`
+    //        and `HELIX_CSET_OLD` (with `stripeCount >= 4` so Managed batching
+    //        would activate) must evacuate directly via global queues/pools
+    //        with zero writes to `self->youngLvbBuf`, `self->oldLvbBuf`,
+    //        `self->specialBuf`, `self->lvbPendingMask`, or `*CopyPlab*`.
+    //    (b) STW `HelixStableRef_EvacuateCSetRootsSTW` with `< 32` roots
+    //        (`stopThreads == true`) must publish directly into global
+    //        `youngWorkQueue` / `oldLvbCopyQueue` (zero stranding in
+    //        `self->youngLvbBuf` / `self->oldLvbBuf`).
+    {
+        quiesceBgGcBegin();
+        uint32_t savedStripes = atomic_load_explicit(
+            &heap->activeYoungPool.stripeCount, memory_order_acquire);
+        atomic_store_explicit(&heap->activeYoungPool.stripeCount, 4U,
+                              memory_order_release);
+        HelixCollector_CollectFullSTW(heap, true, false);
+        HelixHeap_EnsureOldMetadata(heap);
+
+        // Allocate Young objects in a fresh region and retire TLAB/pools.
+        TestNode *yPinRaw =
+            (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        TestNode *yPinScoped =
+            (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        TestNode *yStable0 =
+            (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        TestNode *yStable1 =
+            (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        TestNode *yManagedBatch =
+            (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+        assert(yPinRaw != NULL && yPinScoped != NULL && yStable0 != NULL &&
+               yStable1 != NULL && yManagedBatch != NULL);
+        yPinRaw->id = 164001ULL;
+        yPinScoped->id = 164002ULL;
+        yStable0->id = 164003ULL;
+        yStable1->id = 164004ULL;
+        yManagedBatch->id = 164005ULL;
+        uint32_t yRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)yPinRaw);
+        assert(HelixHeap_RegionIndex(heap, (uintptr_t)yPinScoped) == yRIdx);
+        assert(HelixHeap_RegionIndex(heap, (uintptr_t)yStable0) == yRIdx);
+        assert(HelixHeap_RegionIndex(heap, (uintptr_t)yStable1) == yRIdx);
+        assert(HelixHeap_RegionIndex(heap, (uintptr_t)yManagedBatch) == yRIdx);
+
+        void *sr0 = scalanative_GC_stable_ref_create((void *)yStable0);
+        void *sr1 = scalanative_GC_stable_ref_create((void *)yStable1);
+        assert(sr0 != NULL && sr1 != NULL);
+
+        HelixMutatorThread_RetireBuffers(self);
+        HelixActivePool_ResetSlots(&heap->activeYoungPool);
+        HelixWorkQueue_Clear(&heap->youngWorkQueue);
+
+        // Arm `yRIdx` as `HELIX_CSET_YOUNG` and verify Unmanaged `pin_raw_ptr`
+        // + `pin_scoped` bypass thread-local LVB buffers and copy PLABs.
+        atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[yRIdx],
+                              HELIX_CSET_YOUNG, memory_order_seq_cst);
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+            HELIX_EVAC_ACTIVE_YOUNG, memory_order_seq_cst);
+
+        HelixMutatorThread_EnterUnmanaged(self);
+        assert(!HelixMutatorThread_CanUseThreadLocalGcBuffers(self));
+        TestNode *evacRaw =
+            (TestNode *)scalanative_GC_helix_pin_raw_ptr((void *)yPinRaw);
+        TestNode *evacScoped =
+            (TestNode *)scalanative_GC_pin_scoped((void *)yPinScoped);
+        assert(evacRaw != NULL && evacRaw != yPinRaw &&
+               evacRaw->id == 164001ULL);
+        assert(evacScoped != NULL && evacScoped != yPinScoped &&
+               evacScoped->id == 164002ULL);
+        scalanative_GC_unpin_scoped((void *)evacScoped);
+        assert(self->youngLvbBuf.count == 0U);
+        assert(self->oldLvbBuf.count == 0U);
+        assert(self->specialBufCount == 0U);
+        assert(self->lvbPendingMask == 0U);
+        assert(self->oldCopyPlab.regionId == UINT32_MAX);
+        assert(self->oldLeafCopyPlab.regionId == UINT32_MAX);
+        for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+            assert(self->youngCopyPlabs.byAge[a].regionId == UINT32_MAX);
+        }
+        assert(atomic_load_explicit(&heap->unmanagedEvacInFlight,
+                                    memory_order_acquire) == 0U);
+        assert(!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
+        HelixMutatorThread_Admit(self);
+
+        // Non-vacuous Managed check: with `stripeCount == 4`, `state ==
+        // Managed`, and `!stopThreads`, evacuating `yManagedBatch` MUST buffer
+        // into `self->youngLvbBuf` and set `HELIX_MUTATOR_PENDING_YOUNG_LVB`.
+        assert(HelixMutatorThread_CanUseThreadLocalGcBuffers(self));
+        TestNode *evacManaged = (TestNode *)scalanative_GC_helix_load_barrier(
+            (void *)yManagedBatch, NULL);
+        assert(evacManaged != NULL && evacManaged != yManagedBatch &&
+               evacManaged->id == 164005ULL);
+        assert(self->youngLvbBuf.count == 1U);
+        assert((self->lvbPendingMask & HELIX_MUTATOR_PENDING_YOUNG_LVB) != 0U);
+        HelixBarrier_FlushMutatorYoungLvb(heap, self);
+        assert(self->youngLvbBuf.count == 0U);
+        assert((self->lvbPendingMask & HELIX_MUTATOR_PENDING_YOUNG_LVB) == 0U);
+
+        // Drain queue, then simulate foreground-mutator STW (`stopThreads =
+        // true`, `self != NULL`) calling `HelixStableRef_EvacuateCSetRootsSTW`
+        // for 2 (`< 32`) Young StableRefs: must push straight to
+        // `youngWorkQueue` with zero stranding in `self->youngLvbBuf`.
+        HelixWorkQueue_Clear(&heap->youngWorkQueue);
+        atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
+                              memory_order_seq_cst);
+        assert(!HelixMutatorThread_CanUseThreadLocalGcBuffers(self));
+        HelixStableRef_EvacuateCSetRootsSTW(heap, HELIX_CSET_YOUNG);
+        atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
+                              memory_order_seq_cst);
+        assert(self->youngLvbBuf.count == 0U);
+        assert(self->lvbPendingMask == 0U);
+        assert(!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
+        TestNode *sr0After = (TestNode *)scalanative_GC_stable_ref_get(sr0);
+        TestNode *sr1After = (TestNode *)scalanative_GC_stable_ref_get(sr1);
+        assert(sr0After != yStable0 && sr0After->id == 164003ULL);
+        assert(sr1After != yStable1 && sr1After->id == 164004ULL);
+
+        // Disarm Young CSet, dispose StableRefs, and restore clean heap state.
+        atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[yRIdx],
+                              HELIX_CSET_NONE, memory_order_seq_cst);
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+            HELIX_EVAC_ACTIVE_NONE, memory_order_seq_cst);
+        HelixWorkQueue_Clear(&heap->youngWorkQueue);
+        scalanative_GC_stable_ref_dispose(sr0);
+        scalanative_GC_stable_ref_dispose(sr1);
+
+        // 1c. Verify `EnterUnmanaged` and `SafeYieldBackoff` flush BOTH
+        //     `oldLvbBuf` AND `youngLvbBuf` via hot-line `lvbPendingMask`.
+        HelixWorkQueue_Clear(&heap->youngWorkQueue);
+        HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
+        self->youngLvbBuf.items[0] = (void *)evacRaw;
+        self->youngLvbBuf.count = 1U;
+        self->oldLvbBuf.items[0] = (void *)evacScoped;
+        self->oldLvbBuf.count = 1U;
+        self->lvbPendingMask =
+            HELIX_MUTATOR_PENDING_YOUNG_LVB | HELIX_MUTATOR_PENDING_OLD_LVB;
+        HelixMutatorThread_EnterUnmanaged(self);
+        assert(self->youngLvbBuf.count == 0U);
+        assert(self->oldLvbBuf.count == 0U);
+        assert(self->lvbPendingMask == 0U);
+        assert(!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
+        assert(!HelixWorkQueue_IsEmpty(&heap->oldLvbCopyQueue));
+        HelixMutatorThread_Admit(self);
+
+        HelixWorkQueue_Clear(&heap->youngWorkQueue);
+        HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
+        self->youngLvbBuf.items[0] = (void *)evacRaw;
+        self->youngLvbBuf.count = 1U;
+        self->oldLvbBuf.items[0] = (void *)evacScoped;
+        self->oldLvbBuf.count = 1U;
+        self->lvbPendingMask =
+            HELIX_MUTATOR_PENDING_YOUNG_LVB | HELIX_MUTATOR_PENDING_OLD_LVB;
+        HelixMutator_SafeYieldBackoff(true);
+        assert(self->youngLvbBuf.count == 0U);
+        assert(self->oldLvbBuf.count == 0U);
+        assert(self->lvbPendingMask == 0U);
+        assert(!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
+        assert(!HelixWorkQueue_IsEmpty(&heap->oldLvbCopyQueue));
+        HelixWorkQueue_Clear(&heap->youngWorkQueue);
+        HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
+
+        atomic_store_explicit(&heap->activeYoungPool.stripeCount, savedStripes,
+                              memory_order_release);
+        HelixCollector_CollectFullSTW(heap, true, false);
+        quiesceBgGcEnd();
+    }
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 2. Concurrent TSAN stress: Unmanaged registered thread continuously
+    //    invoking `pin_scoped` & `pin_raw_ptr` on live objects across live
+    //    Young & Old GC cycles (verifies zero buffer/PLAB data races and
+    //    `HelixHeap_WaitUnmanagedEvacQuiesceSTW` quiescence).
+    {
+        const uintptr_t obfMask = (uintptr_t)0x3C3C3C3C3C3C3C3CULL;
+        Test164UnmanagedStressCtx uctx;
+        atomic_init(&uctx.targetObf, 0U);
+        uctx.obfMask = obfMask;
+        atomic_init(&uctx.ready, false);
+        atomic_init(&uctx.stop, false);
+        atomic_init(&uctx.ops, 0ULL);
+
+        pthread_t uTid;
+        assert(scalanative_GC_pthread_create(
+                   &uTid, NULL, test164UnmanagedPinStressThread, &uctx) == 0);
+        while (!atomic_load_explicit(&uctx.ready, memory_order_acquire)) {
+            scalanative_GC_yield();
+            Helix_CpuPause();
+        }
+
+        for (int round = 0; round < 6; round++) {
+            TestNode *root = (TestNode *)scalanative_GC_alloc_small(
+                nodeRtti, sizeof(TestNode));
+            TestNode *child = (TestNode *)scalanative_GC_alloc_small(
+                nodeRtti, sizeof(TestNode));
+            assert(root != NULL && child != NULL);
+            root->id = 164100ULL + (uint64_t)round;
+            child->id = 164200ULL + (uint64_t)round;
+            helixStoreRef(&root->next, child);
+            helixStoreRef(&test164Roots[0], root);
+            atomic_store_explicit(&uctx.targetObf, (uintptr_t)root ^ obfMask,
+                                  memory_order_release);
+            // Allocate enough Young objects so concurrent Young evacuation
+            // stays active while the Unmanaged thread pins `root`.
+            for (int k = 0; k < 512; k++) {
+                TestNode *tmp = (TestNode *)scalanative_GC_alloc_small(
+                    nodeRtti, sizeof(TestNode));
+                assert(tmp != NULL);
+                tmp->id = (uint64_t)k;
+                if (k == 256) {
+                    helixStoreRef(&test164Roots[1], tmp);
+                }
+            }
+            HelixCollector_CollectYoung(heap, true);
+            TestNode *rAfter = (TestNode *)helixLoadRef(&test164Roots[0]);
+            assert(rAfter != NULL && rAfter->id == 164100ULL + (uint64_t)round);
+            TestNode *cAfter = (TestNode *)helixLoadRef(&rAfter->next);
+            assert(cAfter != NULL && cAfter->id == 164200ULL + (uint64_t)round);
+            atomic_store_explicit(&uctx.targetObf, (uintptr_t)rAfter ^ obfMask,
+                                  memory_order_release);
+            if ((round & 1) == 1) {
+                HelixCollector_CollectOld(heap, true);
+            }
+            atomic_store_explicit(&uctx.targetObf, 0U, memory_order_release);
+            helixStoreRef(&test164Roots[0], NULL);
+            helixStoreRef(&test164Roots[1], NULL);
+        }
+
+        atomic_store_explicit(&uctx.stop, true, memory_order_release);
+        assert(pthread_join(uTid, NULL) == 0);
+        assert(atomic_load_explicit(&uctx.ops, memory_order_acquire) > 0ULL);
+        assert(atomic_load_explicit(&heap->unmanagedEvacInFlight,
+                                    memory_order_acquire) == 0U);
+    }
+
+    // 3. Concurrent MPMC `HelixArraySliceQueue` ring + overflow stress:
+    //    2 producers x (RING_CAP + 128) slices vs 2 consumers verifying
+    //    `overflowCount -> sliceCount` publication and lossless conservation.
+    {
+        HelixArraySliceQueue q;
+        HelixArraySliceQueue_Init(&q);
+        const uint32_t perProd = (uint32_t)HELIX_ARRAY_SLICE_RING_CAP + 128U;
+        Test164SliceQueueCtx p0 = {.q = &q, .baseId = 0U, .count = perProd};
+        Test164SliceQueueCtx p1 = {
+            .q = &q, .baseId = perProd, .count = perProd};
+        Test164SliceQueueCtx cons = {.q = &q};
+        atomic_init(&cons.poppedCount, 0ULL);
+        atomic_init(&cons.poppedSum, 0ULL);
+        atomic_init(&cons.producersDone, false);
+
+        pthread_t tp0, tp1, tc0, tc1;
+        assert(pthread_create(&tc0, NULL, test164SliceConsumer, &cons) == 0);
+        assert(pthread_create(&tc1, NULL, test164SliceConsumer, &cons) == 0);
+        assert(pthread_create(&tp0, NULL, test164SliceProducer, &p0) == 0);
+        assert(pthread_create(&tp1, NULL, test164SliceProducer, &p1) == 0);
+        assert(pthread_join(tp0, NULL) == 0);
+        assert(pthread_join(tp1, NULL) == 0);
+        atomic_store_explicit(&cons.producersDone, true, memory_order_release);
+        assert(pthread_join(tc0, NULL) == 0);
+        assert(pthread_join(tc1, NULL) == 0);
+
+        uint64_t total = (uint64_t)perProd * 2ULL;
+        uint64_t expectedSum = (total * (total - 1ULL)) / 2ULL;
+        assert(atomic_load_explicit(&cons.poppedCount, memory_order_acquire) ==
+               total);
+        assert(atomic_load_explicit(&cons.poppedSum, memory_order_acquire) ==
+               expectedSum);
+        assert(HelixArraySliceQueue_IsEmpty(&q));
+        HelixArraySliceQueue_Destroy(&q);
+    }
+#endif
+
+    memset(test164Roots, 0, sizeof(test164Roots));
+    scalanative_GC_remove_roots((void *)test164Roots,
+                                (void *)(test164Roots + 4));
+    atomic_store_explicit(&heap->verifyEnabled, savedVerify,
+                          memory_order_release);
+    HelixCollector_CollectFullSTW(heap, true, false);
+    printf("  [Test 164] PASS (Unmanaged/STW buffer & PLAB safety, Dekker "
+           "quiescence, StableRef non-stranding, PreFlushOldLvb/YoungLvb & "
+           "ArraySliceQueue stress OK)\n");
+}

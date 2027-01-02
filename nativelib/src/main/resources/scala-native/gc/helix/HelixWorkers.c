@@ -1912,7 +1912,7 @@ void HelixHeap_EnterChasingMode(HelixHeap *heap)
              atomic_load_explicit(&self->state, memory_order_relaxed) ==
                  GC_MutatorThreadState_Managed);
         if (wasManaged) {
-            HelixMutatorThread_PreFlushSatb(self);
+            HelixMutatorThread_PreFlushBeforeUnmanaged(self);
             HelixMutatorThread_SwitchState(self,
                                            GC_MutatorThreadState_Unmanaged);
         }
@@ -2689,7 +2689,7 @@ HELIX_INTERNAL void helix_emitTaskSkewWarnSafe(const HelixTaskSkewWarn *warn) {
          atomic_load_explicit(&self->state, memory_order_relaxed) ==
              GC_MutatorThreadState_Managed);
     if (wasManaged) {
-        HelixMutatorThread_PreFlushSatb(self);
+        HelixMutatorThread_PreFlushBeforeUnmanaged(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
     GC_LOG_WARN(
@@ -3195,7 +3195,7 @@ void HelixHeap_RunYoungEvacTaskEx(HelixHeap *heap, size_t snapshotCards,
                  atomic_load_explicit(&self->state, memory_order_relaxed) ==
                      GC_MutatorThreadState_Managed);
             if (wasManaged) {
-                HelixMutatorThread_PreFlushSatb(self);
+                HelixMutatorThread_PreFlushBeforeUnmanaged(self);
                 HelixMutatorThread_SwitchState(self,
                                                GC_MutatorThreadState_Unmanaged);
             }

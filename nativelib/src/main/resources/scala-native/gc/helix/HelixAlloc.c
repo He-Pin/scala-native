@@ -751,7 +751,7 @@ static inline void helix_stallEnterUnmanaged(MutatorThread *self,
     if (self != NULL && !*stallUnmanaged &&
         atomic_load_explicit(&self->state, memory_order_relaxed) ==
             GC_MutatorThreadState_Managed) {
-        HelixMutatorThread_PreFlushSatb(self);
+        HelixMutatorThread_PreFlushBeforeUnmanaged(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
         *stallUnmanaged = true;
     }

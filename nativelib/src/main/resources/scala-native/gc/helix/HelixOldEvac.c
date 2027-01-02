@@ -1549,7 +1549,7 @@ static void helix_runPreemptibleOldPhase4Task(HelixHeap *heap,
             break;
         size_t remaining = totalUnits - cur;
         if (callerIsMutator) {
-            HelixMutatorThread_PreFlushSatb(currentMutatorThread);
+            HelixMutatorThread_PreFlushBeforeUnmanaged(currentMutatorThread);
             HelixMutatorThread_SwitchState(currentMutatorThread,
                                            GC_MutatorThreadState_Unmanaged);
         }
@@ -2538,7 +2538,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         }
 
         if (callerIsMutator) {
-            HelixMutatorThread_PreFlushSatb(currentMutatorThread);
+            HelixMutatorThread_PreFlushBeforeUnmanaged(currentMutatorThread);
             HelixMutatorThread_SwitchState(currentMutatorThread,
                                            GC_MutatorThreadState_Unmanaged);
         }
@@ -3752,7 +3752,8 @@ final_mark_in_stw:;
             // To-Space objects from Group g before Finish-Group-g STW.
             while (!HelixWorkQueue_IsEmpty(&heap->oldLvbCopyQueue)) {
                 if (callerIsMutator) {
-                    HelixMutatorThread_PreFlushSatb(currentMutatorThread);
+                    HelixMutatorThread_PreFlushBeforeUnmanaged(
+                        currentMutatorThread);
                     HelixMutatorThread_SwitchState(
                         currentMutatorThread, GC_MutatorThreadState_Unmanaged);
                 }
@@ -3809,6 +3810,11 @@ final_mark_in_stw:;
             // `oldGroupDrainCards` in O(1) so mutators resume immediately while
             // `helix_workerOldMergeCards` merges cards concurrently outside
             // STW.
+            // Quiesce any in-flight Unmanaged/foreign Step-1 Old CSet
+            // evacuations before flushing mutator buffers and draining
+            // `oldLvbCopyQueue` so no To-Space copy lands after From-Space
+            // reclamation.
+            HelixHeap_WaitUnmanagedEvacQuiesceSTW(heap);
             HelixBarrier_FlushAllMutatorOldLvb(heap);
             uint32_t diagFgLvbW = 0U;
             size_t diagFgLvbChunks = 0U;

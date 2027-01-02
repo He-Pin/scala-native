@@ -1221,6 +1221,14 @@ typedef struct HelixHeap {
     // field (zero fast-path overhead).
 #define HELIX_FULL_STW_PIN_GATE_WRITER ((uint32_t)0x80000000U)
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) fullStwPinGate;
+    // Count of Unmanaged / foreign threads currently inside a Step-1 CSet
+    // evacuation (`scalanative_GC_helix_pin_raw_ptr` /
+    // `scalanative_GC_pin_scoped`). Paired via an RC11/ARMv8 `seq_cst` Dekker
+    // handshake with `HelixSynchronizer_stopThreads = true` in Finish-Young
+    // and Finish-Group STW so From-Space is never drained or freed while an
+    // Unmanaged thread is between `TryInstallForwarding` and global queue push.
+    // Co-located on `fullStwPinGate`'s cold cache line (zero Managed overhead).
+    _Atomic(uint32_t) unmanagedEvacInFlight;
 
     // Cooperative pause handshake for concurrent Old Phase 1 marking workers
     // so co-running Young GC can safely rewrite and
@@ -3022,6 +3030,18 @@ static inline bool HelixHeap_IsYoungEagerSpanAlive(HelixHeap *heap,
                                HELIX_REGION_FLAG_LEAF_HIT);
 }
 void HelixHeap_DrainHotFreeMagLocked(HelixHeap *heap);
+
+// Quiesce any in-flight Unmanaged/foreign Step-1 CSet evacuations inside
+// Finish-Young / Reclaim-Young / Finish-Group STW (strictly after
+// `HelixSynchronizer_AcquireBlocking` has `seq_cst`-published
+// `HelixSynchronizer_stopThreads = true`) before draining global queues and
+// reclaiming From-Space regions.
+static inline void HelixHeap_WaitUnmanagedEvacQuiesceSTW(HelixHeap *heap) {
+    while (UNLIKELY(atomic_load_explicit(&heap->unmanagedEvacInFlight,
+                                         memory_order_seq_cst) != 0U)) {
+        Helix_CpuPause();
+    }
+}
 void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
                                    bool clearOldTables);
 void HelixHeap_DrainQueuedReclaim(HelixHeap *heap, bool clearOldTables);

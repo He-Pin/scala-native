@@ -655,7 +655,9 @@ typedef struct HelixArraySlice {
 #define HELIX_ARRAY_SLICE_FREE_CHUNK_CAP 64U
 
 #ifdef HELIX_WORK_QUEUE_TEST_OVERRIDES
+#ifndef HELIX_ARRAY_SLICE_RING_CAP
 #define HELIX_ARRAY_SLICE_RING_CAP 4U
+#endif
 #elif defined(SCALANATIVE_GC_HELIX_NO_MMU) || (UINTPTR_MAX == UINT32_MAX)
 #define HELIX_ARRAY_SLICE_RING_CAP 8U
 #else
@@ -722,7 +724,7 @@ static inline void HelixArraySliceQueue_Init(HelixArraySliceQueue *q) {
 }
 
 static inline size_t HelixArraySliceQueue_Count(const HelixArraySliceQueue *q) {
-    return atomic_load_explicit(&q->sliceCount, memory_order_acquire);
+    return atomic_load_explicit(&q->sliceCount, memory_order_seq_cst);
 }
 
 static inline bool HelixArraySliceQueue_IsEmpty(const HelixArraySliceQueue *q) {
@@ -738,7 +740,7 @@ static inline bool helixArraySliceRingTryPush(HelixArraySliceQueue *q,
         size_t seq = atomic_load_explicit(&s->seq, memory_order_acquire);
         intptr_t diff = (intptr_t)seq - (intptr_t)pos;
         if (diff == 0) {
-            if (atomic_compare_exchange_weak_explicit(
+            if (atomic_compare_exchange_strong_explicit(
                     &q->ringTail, &pos, pos + 1U, memory_order_relaxed,
                     memory_order_relaxed)) {
                 helixArraySliceCopy(&s->item, slice);
@@ -768,7 +770,7 @@ static inline bool helixArraySliceRingTryPop(HelixArraySliceQueue *q,
         size_t seq = atomic_load_explicit(&s->seq, memory_order_acquire);
         intptr_t diff = (intptr_t)seq - (intptr_t)(pos + 1U);
         if (diff == 0) {
-            if (atomic_compare_exchange_weak_explicit(
+            if (atomic_compare_exchange_strong_explicit(
                     &q->ringHead, &pos, pos + 1U, memory_order_relaxed,
                     memory_order_relaxed)) {
                 helixArraySliceCopy(outSlice, &s->item);
@@ -827,8 +829,12 @@ static inline void HelixArraySliceQueue_Push(HelixArraySliceQueue *q,
         }
     }
     helixArraySliceCopy(&c->items[c->count++], &slice);
-    atomic_fetch_add_explicit(&q->sliceCount, 1U, memory_order_seq_cst);
+    // Publish `overflowCount++` (`release`) strictly BEFORE `sliceCount++`
+    // (`seq_cst`) so any concurrent `Pop` seeing `sliceCount > 0` on an empty
+    // ring is guaranteed to observe `overflowCount > 0` (no spurious
+    // false-negative pop) and RC11/ARMv8 Dekker termination stays lossless.
     atomic_fetch_add_explicit(&q->overflowCount, 1U, memory_order_release);
+    atomic_fetch_add_explicit(&q->sliceCount, 1U, memory_order_seq_cst);
     helix_mutex_unlock(&q->lock);
     if (discard != NULL) {
         HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, discard,
@@ -854,8 +860,11 @@ static inline bool HelixArraySliceQueue_Pop(HelixArraySliceQueue *q,
     if (c != NULL && c->count > 0U) {
         helixArraySliceCopy(outSlice, &c->items[--c->count]);
         got = true;
+        // Decrement `sliceCount` (`acq_rel`) strictly BEFORE `overflowCount`
+        // (`release`) — exact mirror of Push — preserving `overflowCount > 0`
+        // whenever another overflow item remains visible via `sliceCount`.
+        atomic_fetch_sub_explicit(&q->sliceCount, 1U, memory_order_acq_rel);
         atomic_fetch_sub_explicit(&q->overflowCount, 1U, memory_order_release);
-        atomic_fetch_sub_explicit(&q->sliceCount, 1U, memory_order_release);
         if (c->count == 0U) {
             q->head = c->next;
             c->next = NULL;

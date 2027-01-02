@@ -98,15 +98,21 @@ void HelixBarrier_FlushAllMutatorSatb(HelixHeap *heap) {
 }
 
 void HelixBarrier_FlushMutatorOldLvb(HelixHeap *heap, MutatorThread *mutator) {
-    if (mutator == NULL || mutator->oldLvbBuf.count == 0U)
+    if (mutator == NULL)
+        return;
+    if ((mutator->lvbPendingMask & HELIX_MUTATOR_PENDING_OLD_LVB) != 0U) {
+        mutator->lvbPendingMask &= (uint8_t)~HELIX_MUTATOR_PENDING_OLD_LVB;
+    }
+    if (mutator->oldLvbBuf.count == 0U)
         return;
     if (heap == NULL || !heap->initialized) {
         mutator->oldLvbBuf.count = 0U;
         return;
     }
-    HelixWorkQueue_PushItems(&heap->oldLvbCopyQueue, mutator->oldLvbBuf.items,
-                             mutator->oldLvbBuf.count);
+    size_t cnt = mutator->oldLvbBuf.count;
     mutator->oldLvbBuf.count = 0U;
+    HelixWorkQueue_PushItems(&heap->oldLvbCopyQueue, mutator->oldLvbBuf.items,
+                             cnt);
 }
 
 void HelixBarrier_FlushAllMutatorOldLvb(HelixHeap *heap) {
@@ -117,7 +123,12 @@ void HelixBarrier_FlushAllMutatorOldLvb(HelixHeap *heap) {
 
 void HelixBarrier_FlushMutatorYoungLvb(HelixHeap *heap,
                                        MutatorThread *mutator) {
-    if (mutator == NULL || mutator->youngLvbBuf.count == 0U)
+    if (mutator == NULL)
+        return;
+    if ((mutator->lvbPendingMask & HELIX_MUTATOR_PENDING_YOUNG_LVB) != 0U) {
+        mutator->lvbPendingMask &= (uint8_t)~HELIX_MUTATOR_PENDING_YOUNG_LVB;
+    }
+    if (mutator->youngLvbBuf.count == 0U)
         return;
     if (heap == NULL || !heap->initialized) {
         mutator->youngLvbBuf.count = 0U;
@@ -183,7 +194,7 @@ static inline void HelixBarrier_EnqueueSatbValidated(HelixHeap *heap, void *ref,
         }
     }
     MutatorThread *self = currentMutatorThread;
-    if (self != NULL) {
+    if (HelixMutatorThread_CanUseThreadLocalGcBuffers(self)) {
         bool wasEmpty = (self->satb.count == 0U);
         self->satb.items[self->satb.count++] = ref;
         uint32_t reqEpoch;
@@ -351,9 +362,12 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint32_t cset,
         }
     } else {
         MutatorThread *self = currentMutatorThread;
-        HelixYoungPlabSet *youngPlabs = self ? &self->youngCopyPlabs : NULL;
-        HelixAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
-        HelixAllocBuffer *oldLeafPlab = self ? &self->oldLeafCopyPlab : NULL;
+        bool canUseBufs = HelixMutatorThread_CanUseThreadLocalGcBuffers(self);
+        HelixYoungPlabSet *youngPlabs =
+            canUseBufs ? &self->youngCopyPlabs : NULL;
+        HelixAllocBuffer *oldPlab = canUseBufs ? &self->oldCopyPlab : NULL;
+        HelixAllocBuffer *oldLeafPlab =
+            canUseBufs ? &self->oldLeafCopyPlab : NULL;
         result = HelixCollector_EvacuateObjectVerifiedEx(
             heap, (Object *)ref, youngPlabs, oldPlab, oldLeafPlab);
     }
@@ -1157,6 +1171,85 @@ static inline void helixExitFullStwPinGateRead(HelixHeap *heap) {
     atomic_fetch_sub_explicit(&heap->fullStwPinGate, 1U, memory_order_release);
 }
 
+typedef enum HelixPinStep1Result {
+    HELIX_PIN_STEP1_UNCHANGED = 0,
+    HELIX_PIN_STEP1_FORWARDED = 1,
+    HELIX_PIN_STEP1_STW_RETRY = 2
+} HelixPinStep1Result;
+
+// Step-1 CSet evacuation helper shared by `scalanative_GC_helix_pin_raw_ptr`
+// and `scalanative_GC_pin_scoped`. For Managed callers (which block STW),
+// invokes the LVB directly; for Unmanaged / foreign callers, brackets the LVB
+// in a strict RC11/ARMv8 `seq_cst` Dekker handshake (`unmanagedEvacInFlight++`
+// -> `load(HelixSynchronizer_stopThreads)`) paired with Finish-Young /
+// Finish-Group STW (`store(stopThreads=true)` ->
+// `HelixHeap_WaitUnmanagedEvacQuiesceSTW`) so From-Space is never reclaimed
+// while an Unmanaged copy is between `TryInstallForwarding` and global queue
+// publication. Never spins while `HELIX_FULL_STW_PIN_GATE_WRITER` is set (zero
+// Full-STW deadlock).
+static inline HelixPinStep1Result helixPinStep1Evac(HelixHeap *heap,
+                                                    Object *base,
+                                                    bool isManaged,
+                                                    Object **outForwarded) {
+    if (LIKELY(isManaged)) {
+        if (UNLIKELY(atomic_load_explicit(&heap->phase, memory_order_acquire) ==
+                     HELIX_PHASE_FULL_STW)) {
+            uintptr_t fHdr = HelixObject_LoadHeaderAcquire(base);
+            if (HelixObject_IsForwardedWord(fHdr)) {
+                *outForwarded = HelixObject_ResolveForwarded(
+                    HelixObject_ForwardedAddr(fHdr));
+                return HELIX_PIN_STEP1_FORWARDED;
+            }
+            return HELIX_PIN_STEP1_UNCHANGED;
+        }
+        Object *evac = (Object *)scalanative_GC_helix_load_barrier_wide(
+            (void *)base, NULL);
+        if (evac != base) {
+            *outForwarded = evac;
+            return HELIX_PIN_STEP1_FORWARDED;
+        }
+        return HELIX_PIN_STEP1_UNCHANGED;
+    }
+
+    atomic_fetch_add_explicit(&heap->unmanagedEvacInFlight, 1U,
+                              memory_order_seq_cst);
+    bool stwActive = atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                          memory_order_seq_cst);
+    bool fullStw = (atomic_load_explicit(&heap->phase, memory_order_acquire) ==
+                    HELIX_PHASE_FULL_STW);
+    if (LIKELY(!stwActive && !fullStw)) {
+        Object *evac = (Object *)scalanative_GC_helix_load_barrier_wide(
+            (void *)base, NULL);
+        atomic_fetch_sub_explicit(&heap->unmanagedEvacInFlight, 1U,
+                                  memory_order_release);
+        if (evac != base) {
+            *outForwarded = evac;
+            return HELIX_PIN_STEP1_FORWARDED;
+        }
+        return HELIX_PIN_STEP1_UNCHANGED;
+    }
+    // Inspect `base`'s forwarding header BEFORE releasing
+    // `unmanagedEvacInFlight` so Finish-Young / Finish-Group STW cannot reclaim
+    // From-Space while `base` is being read.
+    uintptr_t fHdr = HelixObject_LoadHeaderAcquire(base);
+    Object *fwd = NULL;
+    if (HelixObject_IsForwardedWord(fHdr)) {
+        fwd = HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(fHdr));
+    }
+    atomic_fetch_sub_explicit(&heap->unmanagedEvacInFlight, 1U,
+                              memory_order_release);
+    if (fwd != NULL) {
+        *outForwarded = fwd;
+        return HELIX_PIN_STEP1_FORWARDED;
+    }
+    if (stwActive && !fullStw &&
+        (atomic_load_explicit(&heap->fullStwPinGate, memory_order_acquire) &
+         HELIX_FULL_STW_PIN_GATE_WRITER) == 0U) {
+        return HELIX_PIN_STEP1_STW_RETRY;
+    }
+    return HELIX_PIN_STEP1_UNCHANGED;
+}
+
 HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     HelixHeap *heap = &helixHeap;
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj)) {
@@ -1373,23 +1466,16 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
         bool triedStep1Evac =
             (csetBefore == HELIX_CSET_YOUNG || csetBefore == HELIX_CSET_OLD);
         if (UNLIKELY(triedStep1Evac)) {
-            if (UNLIKELY(
-                    atomic_load_explicit(&heap->phase, memory_order_acquire) ==
-                    HELIX_PHASE_FULL_STW)) {
-                uintptr_t fHdr = HelixObject_LoadHeaderAcquire(base);
-                if (HelixObject_IsForwardedWord(fHdr)) {
-                    Object *fwd = HelixObject_ResolveForwarded(
-                        HelixObject_ForwardedAddr(fHdr));
-                    cur = (void *)((uint8_t *)fwd + interiorOff);
-                    continue;
-                }
-            } else {
-                Object *evac = (Object *)scalanative_GC_helix_load_barrier_wide(
-                    (void *)base, NULL);
-                if (evac != base) {
-                    cur = (void *)((uint8_t *)evac + interiorOff);
-                    continue;
-                }
+            Object *fwd = NULL;
+            HelixPinStep1Result step1Res =
+                helixPinStep1Evac(heap, base, isManaged, &fwd);
+            if (step1Res == HELIX_PIN_STEP1_FORWARDED) {
+                cur = (void *)((uint8_t *)fwd + interiorOff);
+                continue;
+            }
+            if (step1Res == HELIX_PIN_STEP1_STW_RETRY) {
+                Helix_CpuPause();
+                continue;
             }
         }
 
@@ -1555,23 +1641,16 @@ NOINLINE void *scalanative_GC_pin_scoped(void *obj) {
         bool triedStep1Evac =
             (csetBefore == HELIX_CSET_YOUNG || csetBefore == HELIX_CSET_OLD);
         if (UNLIKELY(triedStep1Evac)) {
-            if (UNLIKELY(
-                    atomic_load_explicit(&heap->phase, memory_order_acquire) ==
-                    HELIX_PHASE_FULL_STW)) {
-                uintptr_t fHdr = HelixObject_LoadHeaderAcquire(base);
-                if (HelixObject_IsForwardedWord(fHdr)) {
-                    Object *fwd = HelixObject_ResolveForwarded(
-                        HelixObject_ForwardedAddr(fHdr));
-                    cur = (void *)((uint8_t *)fwd + interiorOff);
-                    continue;
-                }
-            } else {
-                Object *evac = (Object *)scalanative_GC_helix_load_barrier_wide(
-                    (void *)base, NULL);
-                if (evac != base) {
-                    cur = (void *)((uint8_t *)evac + interiorOff);
-                    continue;
-                }
+            Object *fwd = NULL;
+            HelixPinStep1Result step1Res =
+                helixPinStep1Evac(heap, base, isManaged, &fwd);
+            if (step1Res == HELIX_PIN_STEP1_FORWARDED) {
+                cur = (void *)((uint8_t *)fwd + interiorOff);
+                continue;
+            }
+            if (step1Res == HELIX_PIN_STEP1_STW_RETRY) {
+                Helix_CpuPause();
+                continue;
             }
         }
 

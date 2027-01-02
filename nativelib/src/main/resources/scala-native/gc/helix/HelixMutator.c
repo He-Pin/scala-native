@@ -145,6 +145,7 @@ void HelixMutatorThreads_AfterForkChild(void) {
         atomic_store_explicit(&self->satbAckEpoch, 0U, memory_order_relaxed);
         self->oldLvbBuf.count = 0;
         self->youngLvbBuf.count = 0;
+        self->lvbPendingMask = 0U;
         self->specialSpareChunk = NULL;
         self->tlabSampleEnd = 0U;
         self->tlabSampleLastCursor = 0U;
@@ -747,6 +748,7 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
     atomic_store_explicit(&self->isWaiting, false, memory_order_relaxed);
     atomic_store_explicit(&self->inHost, false, memory_order_relaxed);
+    self->lvbPendingMask = 0U;
     atomic_store_explicit(&self->allocatedBytes, 0, memory_order_relaxed);
     uint32_t initSatbEpoch =
         helixHeap.initialized
@@ -1059,27 +1061,36 @@ NOINLINE void HelixMutatorThread_PreFlushSatbSlow(MutatorThread *self) {
 }
 
 NOINLINE void HelixMutatorThread_PreFlushYoungLvbSlow(MutatorThread *self) {
-    if (UNLIKELY(self != NULL && self->youngLvbBuf.count > 0U &&
-                 helixHeap.initialized &&
-                 atomic_load_explicit(&self->state, memory_order_relaxed) ==
-                     GC_MutatorThreadState_Managed &&
-                 !atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                                       memory_order_relaxed))) {
-        HelixBarrier_FlushMutatorYoungLvb(&helixHeap, self);
+    if (UNLIKELY(helixHeap.initialized &&
+                 HelixMutatorThread_CanUseThreadLocalGcBuffers(self))) {
+        if (self->youngLvbBuf.count > 0U) {
+            HelixBarrier_FlushMutatorYoungLvb(&helixHeap, self);
+        } else {
+            self->lvbPendingMask &= (uint8_t)~HELIX_MUTATOR_PENDING_YOUNG_LVB;
+        }
+    }
+}
+
+NOINLINE void HelixMutatorThread_PreFlushOldLvbSlow(MutatorThread *self) {
+    if (UNLIKELY(helixHeap.initialized &&
+                 HelixMutatorThread_CanUseThreadLocalGcBuffers(self))) {
+        if (self->oldLvbBuf.count > 0U) {
+            HelixBarrier_FlushMutatorOldLvb(&helixHeap, self);
+        } else {
+            self->lvbPendingMask &= (uint8_t)~HELIX_MUTATOR_PENDING_OLD_LVB;
+        }
     }
 }
 
 NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     if (self == NULL)
         return;
-    // Fast-gate on thread-local `self->satb.count > 0U` (strictly equivalent to
-    // `satbHasPending != 0`, since `helix_runRaggedSatbPreDrain` skips any
-    // mutator with `satbHasPending == 0` without inspecting `satbAckEpoch`) so
-    // >99% of `@blocking` syscalls touch zero shared cache lines while strictly
-    // preserving Unmanaged pre-flush visibility whenever buffered SATB items
+    // Fast-gate on thread-local `self->satb.count > 0U` and hot-line
+    // `self->lvbPendingMask != 0U` so >99% of `@blocking` syscalls touch zero
+    // shared or cold-tail LVB cache lines while strictly preserving Unmanaged
+    // pre-flush visibility whenever buffered SATB/Young-LVB/Old-LVB items
     // exist.
-    HelixMutatorThread_PreFlushSatb(self);
-    HelixMutatorThread_PreFlushYoungLvb(self);
+    HelixMutatorThread_PreFlushBeforeUnmanaged(self);
     intptr_t top = helixApproximateStackTop();
     HelixMutatorThread_CaptureAsanFakeStack(self);
     atomic_store_explicit(&self->stackTop, top, memory_order_release);

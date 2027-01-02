@@ -1782,7 +1782,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
         }
 
         atomic_fetch_sub_explicit(&heap->oldMarkWorkingWorkers, 1,
-                                  memory_order_acq_rel);
+                                  memory_order_seq_cst);
         bool resumed = false;
         for (;;) {
             if (isConcurrent &&
@@ -1812,10 +1812,10 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 break;
             }
             if (atomic_load_explicit(&heap->oldMarkWorkingWorkers,
-                                     memory_order_acquire) == 0 &&
+                                     memory_order_seq_cst) == 0 &&
                 (!isConcurrent ||
                  atomic_load_explicit(&heap->oldMarkAssistInFlight,
-                                      memory_order_acquire) == 0)) {
+                                      memory_order_seq_cst) == 0)) {
                 if (HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) == 0U &&
                     !HelixChunkDequePool_HasWork(heap->oldMarkDeque) &&
                     HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) == 0U &&
@@ -1825,7 +1825,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                     HelixWorkQueue_ChunkCount(&heap->satbQueue) == 0U) {
                     if (!isConcurrent ||
                         atomic_load_explicit(&heap->oldMarkAssistInFlight,
-                                             memory_order_acquire) == 0) {
+                                             memory_order_seq_cst) == 0) {
                         break;
                     }
                 } else {
