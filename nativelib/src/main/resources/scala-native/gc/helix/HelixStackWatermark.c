@@ -909,7 +909,9 @@ void HelixWm_HealPending(HelixHeap *heap) {
 
 void HelixWm_FinishPending(HelixHeap *heap) {
     HelixAllocBuffer old = {0, 0, 0, UINT32_MAX, 0};
-    const HelixWmPlabs plabs = {.old = &old, .isOldWorker = true};
+    HelixAllocBuffer oldLeaf = {0, 0, 0, UINT32_MAX, 0};
+    const HelixWmPlabs plabs = {
+        .old = &old, .oldLeaf = &oldLeaf, .isOldWorker = true};
     while (HelixWm_AnyPending()) {
         helixWmHealPending(heap, &plabs);
         if (HelixWm_AnyPending()) {
@@ -917,6 +919,7 @@ void HelixWm_FinishPending(HelixHeap *heap) {
         }
     }
     HelixHeap_RetirePlab(heap, &old);
+    HelixHeap_RetirePlab(heap, &oldLeaf);
 }
 
 bool HelixWm_AnyPending(void) {
