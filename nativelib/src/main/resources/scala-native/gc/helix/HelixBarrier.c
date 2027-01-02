@@ -246,7 +246,14 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint32_t cset,
         // `HELIX_REGION_FLAG_LEAF_HIT` strictly before Young weak processing
         // freezes liveness so Finish-Young STW preserves this span even if the
         // mutator immediately clears the source slot before card scan visits.
+        // Only Managed mutators (which block Finish-Young STW) may stamp
+        // `LEAF_HIT` here; Unmanaged pin callers handle `YOUNG_EAGER_LEAF`
+        // under their Step-2 `transientPinCount` Dekker handshake.
+        MutatorThread *lvbSelf = currentMutatorThread;
         if (LIKELY(
+                lvbSelf != NULL &&
+                atomic_load_explicit(&lvbSelf->state, memory_order_relaxed) ==
+                    GC_MutatorThreadState_Managed &&
                 (atomic_load_explicit(
                      (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
                      memory_order_acquire) &
@@ -271,8 +278,15 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint32_t cset,
         // Young weak processing freezes the bitmap) so Finish-Young STW
         // preserves its pin/liveness and traces its outgoing references even if
         // the mutator immediately overwrites the source slot before workers
-        // visit it.
+        // visit it. Only Managed mutators (which block Finish-Young STW) may
+        // write `youngPinLiveBitmap` / `youngWorkQueue` here; Unmanaged FFI
+        // pin callers must go through `helixPinObservedYoungPinnedRegion`
+        // under `transientPinCount` + `CAS(3 -> 5)`.
+        MutatorThread *lvbSelf = currentMutatorThread;
         if (LIKELY(
+                lvbSelf != NULL &&
+                atomic_load_explicit(&lvbSelf->state, memory_order_relaxed) ==
+                    GC_MutatorThreadState_Managed &&
                 (atomic_load_explicit(
                      (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
                      memory_order_acquire) &
@@ -1074,7 +1088,19 @@ static inline void helixPinObservedYoungPinnedRegion(HelixHeap *heap,
                                                      HelixRegion *r,
                                                      Object *base,
                                                      uint8_t csetAfter) {
+#ifdef GC_ASSERTIONS
+    assert(rIdx == HelixHeap_RegionIndex(heap, (uintptr_t)base));
+    {
+        uintptr_t rBase =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+        uintptr_t rTop = atomic_load_explicit(&r->top, memory_order_acquire);
+        assert((uintptr_t)base >= rBase && (uintptr_t)base < rTop);
+    }
+#endif
     if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF)) {
+#ifdef GC_ASSERTIONS
+        assert(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY));
+#endif
         HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap,
                               HelixHeap_GranuleIndex(heap, (uintptr_t)base));
         return;
@@ -1091,6 +1117,9 @@ static inline void helixPinObservedYoungPinnedRegion(HelixHeap *heap,
         }
     }
     if (csetAfter == HELIX_CSET_YOUNG_PINNED_LATCHED) {
+#ifdef GC_ASSERTIONS
+        assert(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY));
+#endif
         HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap,
                               HelixHeap_GranuleIndex(heap, (uintptr_t)base));
     }
@@ -1319,11 +1348,17 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
             break;
         }
 
-        // 1. If `base` resides in an active CSet, evacuate it to To-Space FIRST
-        //    so we never publish a From-Space address into off-heap memory.
+        // 1. If `base` resides in an evacuable CSet (`YOUNG` or `OLD`),
+        //    evacuate it to To-Space FIRST so we never publish a From-Space
+        //    address into off-heap memory. Non-moving probe tags
+        //    (`YOUNG_PINNED`, `YOUNG_PINNED_LATCHED`, `YOUNG_EAGER_LEAF`) MUST
+        //    bypass Step 1 and go directly into Step 2's `transientPinCount` +
+        //    `seq_cst` Dekker handshake (`helixPinObservedYoungPinnedRegion`).
         uint8_t csetBefore = atomic_load_explicit(
             (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_acquire);
-        if (UNLIKELY(csetBefore != HELIX_CSET_NONE)) {
+        bool triedStep1Evac =
+            (csetBefore == HELIX_CSET_YOUNG || csetBefore == HELIX_CSET_OLD);
+        if (UNLIKELY(triedStep1Evac)) {
             if (UNLIKELY(
                     atomic_load_explicit(&heap->phase, memory_order_acquire) ==
                     HELIX_PHASE_FULL_STW)) {
@@ -1421,14 +1456,15 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
             cur = (void *)((uint8_t *)fwd + interiorOff);
             continue;
         }
-        if (csetBefore == HELIX_CSET_NONE) {
+        if (!triedStep1Evac) {
             HelixRegion_ReleaseTransientPin(r);
             continue;
         }
-        // `csetBefore != NONE`, Step 1 LVB already returned `base` unchanged
-        // (evacAbort quiesced, or `base` is intrinsic/already permanently
-        // pinned), and `base` is not forwarded: promote to permanent pin while
-        // still holding `transientPinCount`, then release `transientPinCount`.
+        // `triedStep1Evac == true`, Step 1 LVB already returned `base`
+        // unchanged (evacAbort quiesced, or `base` is intrinsic/already
+        // permanently pinned), and `base` is not forwarded: promote to
+        // permanent pin while still holding `transientPinCount`, then release
+        // `transientPinCount`.
         HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
             HelixHeap_RecordPermanentPin(heap, r, true);
@@ -1475,12 +1511,16 @@ NOINLINE void *scalanative_GC_pin_scoped(void *obj) {
             break;
         }
 
-        // 1. If `base` resides in an active CSet, evacuate it cleanly into
-        //    To-Space FIRST so we never lock a From-Space CSet region when
-        //    evacuation can succeed.
+        // 1. If `base` resides in an evacuable CSet (`YOUNG` or `OLD`),
+        //    evacuate it cleanly into To-Space FIRST so we never lock a
+        //    From-Space CSet region when evacuation can succeed. Non-moving
+        //    probe tags (`YOUNG_PINNED`, `YOUNG_PINNED_LATCHED`,
+        //    `YOUNG_EAGER_LEAF`) go directly to Step 2's Dekker handshake.
         uint8_t csetBefore = atomic_load_explicit(
             (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_acquire);
-        if (UNLIKELY(csetBefore != HELIX_CSET_NONE)) {
+        bool triedStep1Evac =
+            (csetBefore == HELIX_CSET_YOUNG || csetBefore == HELIX_CSET_OLD);
+        if (UNLIKELY(triedStep1Evac)) {
             if (UNLIKELY(
                     atomic_load_explicit(&heap->phase, memory_order_acquire) ==
                     HELIX_PHASE_FULL_STW)) {
@@ -1546,15 +1586,16 @@ NOINLINE void *scalanative_GC_pin_scoped(void *obj) {
             continue;
         }
 
-        // 4. If `csetBefore` was NONE, we raced with STW arming CSet: release
-        //    our transient pin and retry Step 1 to evacuate cleanly to
-        //    To-Space.
-        if (csetBefore == HELIX_CSET_NONE) {
+        // 4. If Step 1 did not run (NONE or probe CSet raced with STW arming
+        //    an evacuable CSet), release our transient pin and retry Step 1 to
+        //    evacuate cleanly to To-Space.
+        if (!triedStep1Evac) {
             HelixRegion_ReleaseTransientPin(r);
             continue;
         }
 
-        // 5. `csetBefore != NONE`, Step 1 LVB already returned `base` unchanged
+        // 5. `triedStep1Evac == true`, Step 1 LVB already returned `base`
+        // unchanged
         //    (meaning evacAbort quiesced, or `base` is intrinsic/permanently
         //    pinned), and `base` is not forwarded: keeping `transientPinCount`
         //    on `r` guarantees `base` cannot move or be reclaimed until

@@ -13064,10 +13064,17 @@ class HelixLoweringTest extends CodeGenSpec {
       : Unit = {
     val sources = Map(
       "Main.scala" ->
-        """import scala.scalanative.unsafe.Ptr
+        """import scala.scalanative.runtime.RawPtr
+          |import scala.scalanative.unsafe.Ptr
           |final class ItemBox(val tag: Int)
+          |class BaseRawWrap(val raw: RawPtr)
+          |class SubRawWrap(r: RawPtr, var extraRaw: RawPtr) extends BaseRawWrap(r)
+          |final class MutableRawWrap(var raw: RawPtr)
+          |final class VolatileRawWrap(@volatile var raw: RawPtr)
+          |final class RawWithRefWrap(val raw: RawPtr, val ref: AnyRef)
           |object Main {
           |  var sink: Int = 0
+          |  var sinkRef: AnyRef = null
           |  @noinline def makeBox(x: Int): ItemBox = {
           |    sink += x
           |    new ItemBox(x)
@@ -13122,7 +13129,17 @@ class HelixLoweringTest extends CodeGenSpec {
           |    val d = selfRefStoreAcrossSafepoint(args.length)
           |    val p: Ptr[Byte] = null
           |    val p2 = takePtr(p)
-          |    if (a(0).tag + b(0).tag + c(1).tag == -999 && d(0) != null && d(1) != null && d(2) != null && p2 != null)
+          |    val rw1 = new BaseRawWrap(null)
+          |    val rw2 = new SubRawWrap(null, null)
+          |    val rw3 = new MutableRawWrap(null)
+          |    val rw4 = new VolatileRawWrap(null)
+          |    val rw5 = new RawWithRefWrap(null, a)
+          |    rw2.extraRaw = rw1.raw
+          |    rw3.raw = rw1.raw
+          |    rw4.raw = rw1.raw
+          |    sinkRef = Array[AnyRef](rw1, rw2, rw3, rw4, rw5)
+          |    if (a(0).tag + b(0).tag + c(1).tag == -999 && d(0) != null && d(1) != null && d(2) != null && p2 != null &&
+          |        sinkRef != null)
           |      println("x")
           |  }
           |}
@@ -13460,6 +13477,88 @@ class HelixLoweringTest extends CodeGenSpec {
         assertTrue(
           "BoxedPtr RTTI must set SingleRawPtrAt0",
           (ptrFlags & RuntimeTypeInformation.Flags.SingleRawPtrAt0) != 0
+        )
+        assertEquals(
+          "BoxedPtr RTTI must keep HasObjectTracer clear",
+          0,
+          ptrFlags & RuntimeTypeInformation.Flags.HasObjectTracer
+        )
+        // Mirror HelixObject_HasImmutableRawPtrFields / HasSingleRawPtrAt0
+        // (bits 11-12 are repurposed only when HasConservativeFields is set and
+        // IsArray / IsInterface / HasInlineRefMap are all clear).
+        def matchesRawPtrFastBit(flags: Int, bit: Int): Boolean = {
+          val F = RuntimeTypeInformation.Flags
+          val mask = F.IsArray | F.IsInterface | F.HasInlineRefMap |
+            F.HasConservativeFields | bit
+          (flags & mask) == (F.HasConservativeFields | bit)
+        }
+        assertTrue(
+          "BoxedPtr must match masked ImmutableRawPtrFields",
+          matchesRawPtrFastBit(
+            ptrFlags,
+            RuntimeTypeInformation.Flags.ImmutableRawPtrFields
+          )
+        )
+        assertTrue(
+          "BoxedPtr must match masked SingleRawPtrAt0",
+          matchesRawPtrFastBit(
+            ptrFlags,
+            RuntimeTypeInformation.Flags.SingleRawPtrAt0
+          )
+        )
+        Seq(
+          "BaseRawWrap",
+          "SubRawWrap",
+          "MutableRawWrap",
+          "VolatileRawWrap",
+          "RawWithRefWrap"
+        ).foreach { clsName =>
+          val info = optimized.infos
+            .collectFirst {
+              case (nir.Global.Top(id), cls: scala.scalanative.linker.Class)
+                  if id == clsName =>
+                cls
+            }
+            .getOrElse(sys.error(s"Missing $clsName class info"))
+          val flags = RuntimeTypeInformation.Flags(info)
+          assertEquals(
+            s"$clsName RTTI must keep HasConservativeFields clear",
+            0,
+            flags & RuntimeTypeInformation.Flags.HasConservativeFields
+          )
+          assertFalse(
+            s"$clsName RTTI must NOT match ImmutableRawPtrFields",
+            matchesRawPtrFastBit(
+              flags,
+              RuntimeTypeInformation.Flags.ImmutableRawPtrFields
+            )
+          )
+          assertFalse(
+            s"$clsName RTTI must NOT match SingleRawPtrAt0",
+            matchesRawPtrFastBit(
+              flags,
+              RuntimeTypeInformation.Flags.SingleRawPtrAt0
+            )
+          )
+        }
+        val arrInfo = optimized.infos
+          .get(nir.Rt.ObjectArray.name)
+          .collect { case cls: scala.scalanative.linker.Class => cls }
+          .getOrElse(sys.error("Missing ObjectArray class info"))
+        val arrFlags = RuntimeTypeInformation.Flags(arrInfo)
+        assertFalse(
+          "Array RTTI must NOT match ImmutableRawPtrFields",
+          matchesRawPtrFastBit(
+            arrFlags,
+            RuntimeTypeInformation.Flags.ImmutableRawPtrFields
+          )
+        )
+        assertFalse(
+          "Array RTTI must NOT match SingleRawPtrAt0",
+          matchesRawPtrFastBit(
+            arrFlags,
+            RuntimeTypeInformation.Flags.SingleRawPtrAt0
+          )
         )
       }
     }

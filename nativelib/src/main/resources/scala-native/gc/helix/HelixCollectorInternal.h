@@ -1277,7 +1277,8 @@ static inline void helix_leaveUnmanagedForGcWork(bool switched) {
 
 // Young GC domain (HelixYoungGC.c).
 HELIX_INTERNAL void helix_workerYoungWeakProc(HelixHeap *heap);
-HELIX_INTERNAL void helix_processYoungWeakSlotsSTW(HelixHeap *heap);
+HELIX_INTERNAL void helix_processYoungWeakSlotsSTW(HelixHeap *heap,
+                                                   bool checkPrunedNonLeaf);
 HELIX_INTERNAL void helix_workerYoungEvac(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerStwYoungDrain(HelixHeap *heap, int workerId);
 HELIX_INTERNAL bool helix_assistYoungWorkChunk(HelixHeap *heap);

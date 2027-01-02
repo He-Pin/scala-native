@@ -2645,6 +2645,18 @@ HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                 weakErrB = wv;
                 break;
             }
+            if (phase == HELIX_VERIFY_FINISH_YOUNG &&
+                heap->csetTable[wR] == HELIX_CSET_NONE &&
+                isYoungRegionState(wSt) &&
+                atomic_load_explicit(&wReg->bitmapState,
+                                     memory_order_acquire) == HELIX_BM_FULL &&
+                !HelixBitmap_Test(&heap->allocBitmap,
+                                  HelixHeap_GranuleIndex(heap, wv))) {
+                weakErr = "WeakSlot dangling into pruned Young object";
+                weakErrA = (uintptr_t)&wSlots[wi];
+                weakErrB = wv;
+                break;
+            }
             uintptr_t wh = HelixObject_LoadHeaderAcquire((Object *)wv);
             if (HelixObject_IsForwardedWord(wh) && otherDomainEvacActive &&
                 (csetTag == HELIX_CSET_NONE ||
@@ -2784,6 +2796,18 @@ HELIX_COLD bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                 !HelixBitmap_Test(&heap->youngPinLiveBitmap,
                                   HelixHeap_GranuleIndex(heap, sv))) {
                 srErr = "StableRef missing youngPinLiveBitmap on YOUNG_PINNED";
+                srErrA = (uintptr_t)&blk->slots[sIdx];
+                srErrB = sv;
+                break;
+            }
+            if (phase == HELIX_VERIFY_FINISH_YOUNG &&
+                heap->csetTable[sR] == HELIX_CSET_NONE &&
+                isYoungRegionState(sSt) &&
+                atomic_load_explicit(&sReg->bitmapState,
+                                     memory_order_acquire) == HELIX_BM_FULL &&
+                !HelixBitmap_Test(&heap->allocBitmap,
+                                  HelixHeap_GranuleIndex(heap, sv))) {
+                srErr = "StableRef dangling into pruned Young object";
                 srErrA = (uintptr_t)&blk->slots[sIdx];
                 srErrB = sv;
                 break;
