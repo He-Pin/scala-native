@@ -4888,6 +4888,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                              memory_order_relaxed) != 0U) {
                         nlEntries[k] |= 0x40000000U;
                     }
+                    hasPrunedNonLeaf = true;
                 }
             }
         } else {
@@ -4916,6 +4917,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     if (anyLive) {
                         nlEntries[k] |= 0x40000000U;
                     }
+                    hasPrunedNonLeaf = true;
                 }
             }
         }
@@ -4923,7 +4925,6 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, f2aItems,
                                 (size_t)nlCount * sizeof(HelixStwPruneF2aItem));
         }
-        hasPrunedNonLeaf = (nlCount > 0U && !hasLateRescue);
     }
 
     // Finalize external `weakSlotRegions` strictly AFTER Window-B (when

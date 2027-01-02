@@ -43,6 +43,15 @@
 //      and stamped `headLeafHit = 1 (rel)` before `transientPin[1]-- (rel)`,
 //      Finish-Young MUST observe `spanAlive == 1` across every RC11 & ARMv8
 //      interleaving!
+// 4. Unmanaged/FFI `scalanative_GC_helix_pin_raw_ptr` on a `YOUNG_EAGER`
+//    Humongous continuation region `R1` resolving head `R0` and executing the
+//    symmetric `seq_cst` Dekker handshake (`transientPin[0]++ (sc) -> load
+//    cset[0] (sc) -> headLeafHit=1 / permPin[0]=1 -> fence(sc) ->
+//    transientPin[0]-- (rel)`) racing Finish-Young STW disarm & reclamation.
+//    Under `-DHELIX_GENMC_BROKEN_PIN_RAW_MODEL=1` (bypassing `transientPin`
+//    and doing a relaxed/acquire check of `csetTable[1]` before stamping
+//    `headLeafHit`), Finish-Young frees `[R0, R1]` while the waking FFI thread
+//    stamps a stale `LEAF_HIT` onto the freed span -> assertion fails!
 // =============================================================================
 #include <assert.h>
 #include <pthread.h>
@@ -55,10 +64,14 @@
 
 static _Atomic(uint32_t) csetTable[2];
 static _Atomic(uint32_t) transientPin[2];
+static _Atomic(uint32_t) permPin[2];
 static _Atomic(uint32_t) headLeafHit; // HELIX_REGION_FLAG_LEAF_HIT on R0
+static _Atomic(uint32_t) spanFreed;   // 1 after Finish-Young frees [R0, R1]
 static _Atomic(uint32_t) oldSlot;     // Old->R1 dirty-card slot
 static _Atomic(uint32_t) initStwDone; // Init-Young STW release barrier
 static _Atomic(uint32_t) finSawArmed; // Thread 4 saw cset == YOUNG_EAGER_LEAF
+static _Atomic(uint32_t) rawPinSawArmed;
+static _Atomic(uint32_t) rawPinStampedAfterFree;
 
 // Thread 1: Managed Mutator loading `oldSlot` (via LVB) then overwriting it.
 static void *mutator_lvb_thread(void *arg) {
@@ -127,15 +140,84 @@ static void *ffi_finish_pinner_thread(void *arg) {
     return NULL;
 }
 
+// Thread 5: Unmanaged FFI `scalanative_GC_helix_pin_raw_ptr` on a `YOUNG_EAGER`
+// Humongous continuation pointer (`R1`) resolving head `R0` and executing the
+// full `seq_cst` Dekker handshake vs Finish-Young STW disarm & reclamation.
+static void *ffi_pin_raw_ptr_humongous_thread(void *arg) {
+    (void)arg;
+#ifdef HELIX_GENMC_BROKEN_PIN_RAW_MODEL
+    // Buggy pre-fix fast path: no `transientPin`, acquire-load `csetTable[1]`
+    // then stamp `headLeafHit` -> races Finish-Young disarm & free!
+    uint32_t cs = atomic_load_explicit(&csetTable[1], memory_order_acquire);
+    if (cs == CSET_YOUNG_EAGER_LEAF) {
+        atomic_store_explicit(&rawPinSawArmed, 1U, memory_order_release);
+        if (atomic_load_explicit(&spanFreed, memory_order_acquire) != 0U) {
+            atomic_store_explicit(&rawPinStampedAfterFree, 1U,
+                                  memory_order_release);
+        }
+        atomic_fetch_or_explicit(&headLeafHit, 1U, memory_order_acq_rel);
+    }
+#else
+    // Production fix: resolve `head = R0`, take `transientPin[0]++ (seq_cst)`,
+    // verify `!spanFreed (seq_cst)`, load `csetTable[0] (seq_cst)`, stamp
+    // `headLeafHit` (when armed) + `permPin[0] = 1` + `fence(seq_cst)`, then
+    // release `transientPin[0]--`. Whenever `cs == CSET_YOUNG_EAGER_LEAF`,
+    // Dekker guarantees Finish-Young sees `rawAlive == 1` (`spanFreed == 0`).
+    atomic_fetch_add_explicit(&transientPin[0], 1U, memory_order_seq_cst);
+    if (atomic_load_explicit(&spanFreed, memory_order_seq_cst) == 0U) {
+        uint32_t cs = atomic_load_explicit(&csetTable[0], memory_order_seq_cst);
+        if (cs == CSET_YOUNG_EAGER_LEAF) {
+            atomic_store_explicit(&rawPinSawArmed, 1U, memory_order_release);
+            if (atomic_load_explicit(&spanFreed, memory_order_acquire) != 0U) {
+                atomic_store_explicit(&rawPinStampedAfterFree, 1U,
+                                      memory_order_release);
+            }
+            atomic_fetch_or_explicit(&headLeafHit, 1U, memory_order_acq_rel);
+        }
+        atomic_store_explicit(&permPin[0], 1U, memory_order_release);
+        atomic_thread_fence(memory_order_seq_cst);
+    }
+    atomic_fetch_sub_explicit(&transientPin[0], 1U, memory_order_release);
+#endif
+    return NULL;
+}
+
+// Thread 6: Unmanaged FFI `scalanative_GC_helix_pin_raw_ptr` on a `YOUNG_EAGER`
+// Humongous continuation (`R1`) racing Init-Young STW arming `R0..R1`.
+static void *ffi_pin_raw_ptr_init_thread(void *arg) {
+    (void)arg;
+#ifdef HELIX_GENMC_BROKEN_PIN_RAW_MODEL
+    uint32_t cs = atomic_load_explicit(&csetTable[1], memory_order_acquire);
+    if (cs == CSET_YOUNG_EAGER_LEAF) {
+        atomic_fetch_or_explicit(&headLeafHit, 1U, memory_order_acq_rel);
+    }
+#else
+    atomic_fetch_add_explicit(&transientPin[0], 1U, memory_order_seq_cst);
+    uint32_t cs = atomic_load_explicit(&csetTable[0], memory_order_seq_cst);
+    if (cs == CSET_YOUNG_EAGER_LEAF) {
+        atomic_fetch_or_explicit(&headLeafHit, 1U, memory_order_acq_rel);
+    }
+    atomic_store_explicit(&permPin[0], 1U, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    atomic_fetch_sub_explicit(&transientPin[0], 1U, memory_order_release);
+#endif
+    return NULL;
+}
+
 int main(void) {
     atomic_init(&csetTable[0], CSET_NONE);
     atomic_init(&csetTable[1], CSET_NONE);
     atomic_init(&transientPin[0], 0U);
     atomic_init(&transientPin[1], 0U);
+    atomic_init(&permPin[0], 0U);
+    atomic_init(&permPin[1], 0U);
     atomic_init(&headLeafHit, 0U);
+    atomic_init(&spanFreed, 0U);
     atomic_init(&oldSlot, OBJ_R1);
     atomic_init(&initStwDone, 0U);
     atomic_init(&finSawArmed, 0U);
+    atomic_init(&rawPinSawArmed, 0U);
+    atomic_init(&rawPinStampedAfterFree, 0U);
 
     // Scenario A: LVB vs Card-Scan overwrite on `R1` (no FFI pin).
     atomic_store_explicit(&csetTable[0], CSET_YOUNG_EAGER_LEAF,
@@ -226,6 +308,80 @@ int main(void) {
 
     if (atomic_load_explicit(&finSawArmed, memory_order_acquire) != 0U) {
         assert(spanAlive == 1U);
+    }
+
+    // Scenario D: Unmanaged `scalanative_GC_helix_pin_raw_ptr` on a
+    // `YOUNG_EAGER` Humongous continuation (`R1`) racing Finish-Young STW
+    // disarm & reclamation (`spanFreed = 1` when `spanAlive == 0`).
+    atomic_store_explicit(&headLeafHit, 0U, memory_order_relaxed);
+    atomic_store_explicit(&permPin[0], 0U, memory_order_relaxed);
+    atomic_store_explicit(&permPin[1], 0U, memory_order_relaxed);
+    atomic_store_explicit(&spanFreed, 0U, memory_order_relaxed);
+    atomic_store_explicit(&rawPinSawArmed, 0U, memory_order_relaxed);
+    atomic_store_explicit(&rawPinStampedAfterFree, 0U, memory_order_relaxed);
+    atomic_store_explicit(&csetTable[0], CSET_YOUNG_EAGER_LEAF,
+                          memory_order_seq_cst);
+    atomic_store_explicit(&csetTable[1], CSET_YOUNG_EAGER_LEAF,
+                          memory_order_seq_cst);
+
+    pthread_t tRaw;
+    pthread_create(&tRaw, NULL, ffi_pin_raw_ptr_humongous_thread, NULL);
+
+    atomic_store_explicit(&csetTable[0], CSET_NONE, memory_order_seq_cst);
+    atomic_store_explicit(&csetTable[1], CSET_NONE, memory_order_seq_cst);
+    uint32_t rp0 = atomic_load_explicit(&transientPin[0], memory_order_seq_cst);
+    uint32_t rp1 = atomic_load_explicit(&transientPin[1], memory_order_seq_cst);
+    uint32_t pp0 = atomic_load_explicit(&permPin[0], memory_order_seq_cst);
+    uint32_t pp1 = atomic_load_explicit(&permPin[1], memory_order_seq_cst);
+    uint32_t rhit = atomic_load_explicit(&headLeafHit, memory_order_acquire);
+    uint32_t rawAlive = ((rp0 | rp1 | pp0 | pp1 | rhit) != 0U) ? 1U : 0U;
+    if (!rawAlive) {
+        atomic_store_explicit(&spanFreed, 1U, memory_order_seq_cst);
+    }
+    pthread_join(tRaw, NULL);
+
+    assert(atomic_load_explicit(&rawPinStampedAfterFree,
+                                memory_order_acquire) == 0U);
+    if (atomic_load_explicit(&rawPinSawArmed, memory_order_acquire) != 0U) {
+        assert(rawAlive == 1U);
+    }
+
+    // Scenario E: Unmanaged `scalanative_GC_helix_pin_raw_ptr` on `YOUNG_EAGER`
+    // Humongous continuation (`R1`) racing Init-Young STW arming `R0..R1`:
+    // either Init-Young observes `transientPin[0] || permPin[0]` and disarms,
+    // or `tRawInit` observes `YOUNG_EAGER_LEAF` and stamps `headLeafHit` +
+    // `permPin[0]` so Finish-Young NEVER reclaims the live pinned span!
+    atomic_store_explicit(&headLeafHit, 0U, memory_order_relaxed);
+    atomic_store_explicit(&permPin[0], 0U, memory_order_relaxed);
+    atomic_store_explicit(&permPin[1], 0U, memory_order_relaxed);
+    atomic_store_explicit(&csetTable[0], CSET_NONE, memory_order_seq_cst);
+    atomic_store_explicit(&csetTable[1], CSET_NONE, memory_order_seq_cst);
+
+    pthread_t tRawInit;
+    pthread_create(&tRawInit, NULL, ffi_pin_raw_ptr_init_thread, NULL);
+
+    atomic_store_explicit(&csetTable[0], CSET_YOUNG_EAGER_LEAF,
+                          memory_order_seq_cst);
+    atomic_store_explicit(&csetTable[1], CSET_YOUNG_EAGER_LEAF,
+                          memory_order_seq_cst);
+    uint32_t ir0 = atomic_load_explicit(&transientPin[0], memory_order_seq_cst);
+    uint32_t ir1 = atomic_load_explicit(&transientPin[1], memory_order_seq_cst);
+    uint32_t ip0 = atomic_load_explicit(&permPin[0], memory_order_seq_cst);
+    uint32_t ip1 = atomic_load_explicit(&permPin[1], memory_order_seq_cst);
+    uint32_t rawInitArmed = 1U;
+    if ((ir0 | ir1 | ip0 | ip1) != 0U) {
+        atomic_store_explicit(&csetTable[0], CSET_NONE, memory_order_seq_cst);
+        atomic_store_explicit(&csetTable[1], CSET_NONE, memory_order_seq_cst);
+        rawInitArmed = 0U;
+    }
+    pthread_join(tRawInit, NULL);
+    if (rawInitArmed) {
+        atomic_store_explicit(&csetTable[0], CSET_NONE, memory_order_seq_cst);
+        atomic_store_explicit(&csetTable[1], CSET_NONE, memory_order_seq_cst);
+        uint32_t fpp0 = atomic_load_explicit(&permPin[0], memory_order_seq_cst);
+        uint32_t fhit =
+            atomic_load_explicit(&headLeafHit, memory_order_acquire);
+        assert((fpp0 | fhit) != 0U);
     }
     return 0;
 }

@@ -1292,27 +1292,36 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
         helixEnterFullStwPinGateRead(heap);
     }
 
-    // O(1) zero-atomic fast path for intrinsically immovable Humongous slabs
-    // (e.g., pooled multi-MiB byte arrays / direct-style chunk slabs):
-    // `HUMONGOUS_START` and `HUMONGOUS_CONT` regions never enter Young/Old
-    // CSets or relocate during Full STW, and their liveness is tracked by
-    // reachability (`liveBitmap`) rather than `permanentPinCount`.
+    // O(1) zero-atomic fast path strictly for Managed callers pinning
+    // Humongous slabs (`HUMONGOUS_START` / `HUMONGOUS_CONT`): Managed
+    // execution blocks Init-Young and Finish-Young STWs so `csetTable[fastIdx]`
+    // cannot transition concurrently, and Humongous slabs never relocate in
+    // Young, Old Group, or Full-STW compaction. When `YOUNG_EAGER` probing is
+    // currently armed (`HELIX_CSET_YOUNG_EAGER_LEAF`), stamp `head->LEAF_HIT`
+    // before returning without polluting `pinBitmap` / `permanentPinCount` on
+    // pooled Humongous slabs. Unmanaged (`!isManaged`) callers MUST NOT take
+    // this fast path: they fall through to `FindObjectContaining` -> `head`
+    // `transientPinCount` + `seq_cst` `csetTable` Dekker handshake below so
+    // they cannot race Init-Young arming or Finish-Young reclamation (and
+    // tenured non-`YOUNG_EAGER` slabs still skip `pinBitmap` /
+    // `permanentPinCount`).
     uint32_t fastIdx = HelixHeap_RegionIndex(heap, (uintptr_t)ptr);
-    if (LIKELY(fastIdx < HelixHeap_CommittedRegions(heap))) {
+    if (LIKELY(isManaged && fastIdx < HelixHeap_CommittedRegions(heap))) {
         HelixRegionState fastSt = (HelixRegionState)atomic_load_explicit(
             &heap->regions[fastIdx].state, memory_order_acquire);
         if (UNLIKELY(fastSt == HELIX_REGION_HUMONGOUS_START ||
                      fastSt == HELIX_REGION_HUMONGOUS_CONT)) {
-            if (UNLIKELY(atomic_load_explicit(
-                             (_Atomic(uint8_t) *)&heap->csetTable[fastIdx],
-                             memory_order_acquire) ==
-                         HELIX_CSET_YOUNG_EAGER_LEAF)) {
+            uint8_t fastCSet = atomic_load_explicit(
+                (_Atomic(uint8_t) *)&heap->csetTable[fastIdx],
+                memory_order_acquire);
+            if (UNLIKELY(fastCSet == HELIX_CSET_YOUNG_EAGER_LEAF)) {
                 uint32_t headId = HelixHeap_SpanHeadId(heap, fastIdx);
-                HelixRegion_SetFlag(&heap->regions[headId],
-                                    HELIX_REGION_FLAG_LEAF_HIT);
-            }
-            if (UNLIKELY(!isManaged)) {
-                helixExitFullStwPinGateRead(heap);
+                if (LIKELY(headId < HelixHeap_CommittedRegions(heap)) &&
+                    !HelixRegion_HasFlagRelaxed(&heap->regions[headId],
+                                                HELIX_REGION_FLAG_LEAF_HIT)) {
+                    HelixRegion_SetFlag(&heap->regions[headId],
+                                        HELIX_REGION_FLAG_LEAF_HIT);
+                }
             }
             return ptr;
         }
@@ -1403,27 +1412,47 @@ NOINLINE void *scalanative_GC_helix_pin_raw_ptr(void *ptr) {
         //    `PIN_BITMAP_DIRTY` until non-CSet residence is confirmed so a
         //    concurrent-CSet retry never self-sabotages Step 1 evacuation.
         HelixRegion_AddTransientPin(r);
+        HelixRegionState postPinSt = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_seq_cst);
+        if (UNLIKELY(HelixRegion_IsInactiveState(postPinSt))) {
+            HelixRegion_ReleaseTransientPin(r);
+            ret = cur;
+            break;
+        }
         uint8_t csetAfter = atomic_load_explicit(
             (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
         if (LIKELY(csetAfter == HELIX_CSET_NONE ||
                    HelixHeap_IsYoungPinnedCSet(csetAfter) ||
                    csetAfter == HELIX_CSET_YOUNG_EAGER_LEAF)) {
+            if (csetAfter == HELIX_CSET_NONE &&
+                (postPinSt == HELIX_REGION_HUMONGOUS_START ||
+                 postPinSt == HELIX_REGION_HUMONGOUS_CONT) &&
+                !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_EAGER)) {
+                // Tenured non-`YOUNG_EAGER` Old Humongous slab: never enters
+                // any evacuable CSet or Full-STW relocation; avoid polluting
+                // `pinBitmap` / `permanentPinCount` on pooled Humongous slabs.
+                HelixRegion_ReleaseTransientPin(r);
+                ret = (void *)((uint8_t *)base + interiorOff);
+                break;
+            }
             if (UNLIKELY(HelixHeap_IsYoungPinnedCSet(csetAfter))) {
                 helixPinObservedYoungPinnedRegion(heap, rIdx, r, base,
                                                   csetAfter);
             } else if (UNLIKELY(csetAfter == HELIX_CSET_YOUNG_EAGER_LEAF)) {
                 uint32_t headId = HelixHeap_SpanHeadId(heap, rIdx);
-                HelixRegion_SetFlag(&heap->regions[headId],
-                                    HELIX_REGION_FLAG_LEAF_HIT);
+                if (LIKELY(headId < HelixHeap_CommittedRegions(heap))) {
+                    HelixRegion_SetFlag(&heap->regions[headId],
+                                        HELIX_REGION_FLAG_LEAF_HIT);
+                }
             }
             HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
             if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
                 HelixHeap_RecordPermanentPin(heap, r, true);
             }
-            // Ensure `permanentPinCount` (and `youngPinLiveBitmap` on a probed
-            // Young region) is globally visible before releasing
-            // `transientPinCount` so Init-STW / Finish-Young sees >= 1 live
-            // pin.
+            // Ensure `permanentPinCount` (and `youngPinLiveBitmap` /
+            // `LEAF_HIT` on probed Young / `YOUNG_EAGER` spans) is globally
+            // visible before releasing `transientPinCount` so Init-STW /
+            // Finish-Young observes >= 1 live pin or `LEAF_HIT`.
             atomic_thread_fence(memory_order_seq_cst);
             HelixRegion_ReleaseTransientPin(r);
             ret = (void *)((uint8_t *)base + interiorOff);
