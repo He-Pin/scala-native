@@ -147,9 +147,12 @@ _Static_assert(
 typedef struct HelixSpanSpmcSlot {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t head;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t tail;
-    // Owner-private P2C PRNG state isolated on its own 64B cache line so PRNG
-    // updates never dirty `tail`'s line polled by concurrent thieves.
+    // Owner-private P2C PRNG state and shadow-cached `head` isolated on their
+    // own 64B cache line so owner updates never dirty `tail`'s line polled by
+    // concurrent thieves (0 extra cache lines; reloads `head` with `acquire`
+    // before any wraparound overwrite).
     _Alignas(HELIX_CACHE_LINE_SIZE) uint64_t p2cRng;
+    uint64_t cachedHead;
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) buf[HELIX_SPAN_SPMC_CAP];
 } HelixSpanSpmcSlot;
 
@@ -408,6 +411,7 @@ static inline void HelixSpanRingPool_Clear(HelixSpanRingPool *pool) {
     for (int i = 0; i < HELIX_FJ_MAX_SLOTS; i++) {
         atomic_store_explicit(&pool->slots[i].head, 0ULL, memory_order_relaxed);
         atomic_store_explicit(&pool->slots[i].tail, 0ULL, memory_order_relaxed);
+        pool->slots[i].cachedHead = 0ULL;
     }
     atomic_store_explicit(&pool->spanWorkMask, 0ULL, memory_order_release);
     HelixSpanRingPool_ResetDomains(pool);
@@ -433,6 +437,7 @@ static inline void HelixSpanRingPool_ResetAfterFork(HelixSpanRingPool *pool) {
         atomic_store_explicit(&pool->slots[i].head, 0ULL, memory_order_relaxed);
         atomic_store_explicit(&pool->slots[i].tail, 0ULL, memory_order_relaxed);
         pool->slots[i].p2cRng = 0ULL;
+        pool->slots[i].cachedHead = 0ULL;
     }
 }
 
@@ -446,10 +451,15 @@ static inline uint32_t helixSpanSpmcPushBatch(HelixSpanRingPool *pool,
                                               uint32_t count) {
     HelixSpanSpmcSlot *s = &pool->slots[slotIdx];
     uint64_t t = atomic_load_explicit(&s->tail, memory_order_relaxed);
-    uint64_t h = atomic_load_explicit(&s->head, memory_order_acquire);
+    uint64_t h = s->cachedHead;
     uint64_t used = (t >= h) ? (t - h) : (uint64_t)HELIX_SPAN_SPMC_CAP;
-    if (used >= (uint64_t)HELIX_SPAN_SPMC_CAP) {
-        return 0U;
+    if (UNLIKELY(used + (uint64_t)count > (uint64_t)HELIX_SPAN_SPMC_CAP)) {
+        h = atomic_load_explicit(&s->head, memory_order_acquire);
+        s->cachedHead = h;
+        used = (t >= h) ? (t - h) : (uint64_t)HELIX_SPAN_SPMC_CAP;
+        if (used >= (uint64_t)HELIX_SPAN_SPMC_CAP) {
+            return 0U;
+        }
     }
     uint32_t freeSlots = (uint32_t)((uint64_t)HELIX_SPAN_SPMC_CAP - used);
     uint32_t n = count < freeSlots ? count : freeSlots;

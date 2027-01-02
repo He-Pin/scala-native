@@ -1114,37 +1114,40 @@ void helix_scanSpecialEntrySTW(
         LIKELY(atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                                     memory_order_relaxed) == HELIX_CSET_NONE)) {
         if (cachedYoungClean == HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN) {
-            // O(1) zero-deref skip for `inOldPrefix` immutable raw-pointer
-            // owners (`RTTI_FLAG_IMMUTABLE_RAW_PTR_FIELDS`) confirmed to hold
-            // either a permanently off-heap address (`youngPinR0 ==
-            // UINT32_MAX`) or a target inside an active Old/Humongous region
-            // `youngPinR0` re-verified to remain non-`YOUNG_EAGER` and
-            // non-`RAW_PTR`.
-            if (LIKELY(inOldPrefix && !isYoungRegionState(st))) {
-                uint32_t cachedTargetR = entry->youngPinR0;
-                if (cachedTargetR == UINT32_MAX) {
+            // O(1) zero-deref skip for immutable single-raw-ptr owners
+            // (`RTTI_FLAG_IMMUTABLE_RAW_PTR_FIELDS |
+            // RTTI_FLAG_SINGLE_RAW_PTR_AT_0`):
+            // - `youngPinR0 == UINT32_MAX` (permanently-null `w == 0` sentinel)
+            //   is strictly valid for tenured `inOldPrefix` non-Young owners so
+            //   pre-constructor Young windows stay 100% sound.
+            // - `youngPinR0 < committed` (observed non-zero in-heap immutable
+            //   pointer targeting an active non-`YOUNG_EAGER`, non-`RAW_PTR`
+            //   Old/Humongous region) applies to BOTH Young and Old owners and
+            //   re-verifies `tr->state` & `tr->regionFlags` in O(1) without
+            //   touching `obj` or `allocBitmap`.
+            uint32_t cachedTargetR = entry->youngPinR0;
+            if (cachedTargetR == UINT32_MAX) {
+                if (LIKELY(inOldPrefix && !isYoungRegionState(st))) {
                     if (outYoungSkipped != NULL) {
                         (*outYoungSkipped)++;
                     }
                     return;
                 }
-                if (LIKELY(cachedTargetR < committed)) {
-                    HelixRegion *tr = &heap->regions[cachedTargetR];
-                    HelixRegionState tst =
-                        (HelixRegionState)atomic_load_explicit(
-                            &tr->state, memory_order_relaxed);
-                    uint32_t tFlags = atomic_load_explicit(
-                        &tr->regionFlags, memory_order_relaxed);
-                    if ((tst == HELIX_REGION_OLD ||
-                         tst == HELIX_REGION_HUMONGOUS_START ||
-                         tst == HELIX_REGION_HUMONGOUS_CONT) &&
-                        (tFlags & (HELIX_REGION_FLAG_YOUNG_EAGER |
-                                   HELIX_REGION_FLAG_RAW_PTR)) == 0U) {
-                        if (outYoungSkipped != NULL) {
-                            (*outYoungSkipped)++;
-                        }
-                        return;
+            } else if (LIKELY(cachedTargetR < committed)) {
+                HelixRegion *tr = &heap->regions[cachedTargetR];
+                HelixRegionState tst = (HelixRegionState)atomic_load_explicit(
+                    &tr->state, memory_order_relaxed);
+                uint32_t tFlags = atomic_load_explicit(&tr->regionFlags,
+                                                       memory_order_relaxed);
+                if ((tst == HELIX_REGION_OLD ||
+                     tst == HELIX_REGION_HUMONGOUS_START ||
+                     tst == HELIX_REGION_HUMONGOUS_CONT) &&
+                    (tFlags & (HELIX_REGION_FLAG_YOUNG_EAGER |
+                               HELIX_REGION_FLAG_RAW_PTR)) == 0U) {
+                    if (outYoungSkipped != NULL) {
+                        (*outYoungSkipped)++;
                     }
+                    return;
                 }
             }
             HelixSpecialEntry_ClearYoungCache(entry);
@@ -1380,7 +1383,7 @@ void helix_scanSpecialEntrySTW(
         uintptr_t w = atomic_load_explicit(
             (_Atomic(uintptr_t) *)&obj->fields[0], memory_order_relaxed);
         if (!HelixHeap_ContainsAddr(heap, w)) {
-            if (inOldPrefix && !isYoungRegionState(st) &&
+            if (w == 0U && inOldPrefix && !isYoungRegionState(st) &&
                 HelixObject_HasImmutableRawPtrFields(rtti)) {
                 entry->youngCleanHandle = HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN;
                 entry->youngPinR0 = UINT32_MAX;
@@ -1407,8 +1410,7 @@ void helix_scanSpecialEntrySTW(
              wst == HELIX_REGION_HUMONGOUS_CONT) &&
             (wFlags & (HELIX_REGION_FLAG_YOUNG_EAGER |
                        HELIX_REGION_FLAG_RAW_PTR)) == 0U) {
-            if (inOldPrefix && !isYoungRegionState(st) &&
-                HelixObject_HasImmutableRawPtrFields(rtti) &&
+            if (HelixObject_HasImmutableRawPtrFields(rtti) &&
                 (wst != HELIX_REGION_OLD ||
                  w < atomic_load_explicit(&wr->top, memory_order_relaxed))) {
                 entry->youngCleanHandle = HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN;
@@ -1437,6 +1439,64 @@ void helix_scanSpecialEntrySTW(
     }
 }
 
+// Single-header-read prune & pre-cache classification for surviving
+// `specialObjects[]` entries during Finish-Young / Final-Mark / Finish-Group
+// STW. Returns `true` to keep `resolved` (pre-caching
+// `HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN` when `resolved` is an immutable
+// single-raw-ptr owner targeting a non-`YOUNG_EAGER`, non-`RAW_PTR`
+// Old/Humongous region), or `false` to prune resumed VT tracers and permanently
+// off-heap immutable raw-ptr owners.
+static inline bool
+helixKeepAndPreCacheSpecialPruneSTW(HelixHeap *heap, uint32_t committed,
+                                    const Object *resolved,
+                                    HelixSpecialEntry *entry) {
+    if (entry->youngCleanHandle == HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN) {
+        return true;
+    }
+    uintptr_t h = HelixObject_LoadHeaderAcquire(resolved);
+    if (UNLIKELY(h == 0U || HelixObject_IsForwardedWord(h))) {
+        return true;
+    }
+    Rtti *rtti = HelixObject_RttiFromHeader(h);
+    if (helixIsCacheableObjectTracerOwner(rtti)) {
+        return atomic_load_explicit((_Atomic(uintptr_t) *)&resolved->fields[0],
+                                    memory_order_acquire) != 0U;
+    }
+    if (HelixObject_HasSingleRawPtrAt0(rtti) &&
+        HelixObject_HasImmutableRawPtrFields(rtti) &&
+        !Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)) {
+        uintptr_t w = atomic_load_explicit(
+            (_Atomic(uintptr_t) *)&resolved->fields[0], memory_order_acquire);
+        if (w != 0U) {
+            if (!HelixHeap_ContainsAddr(heap, w)) {
+                return false;
+            }
+            uint32_t wRIdx = HelixHeap_RegionIndex(heap, w);
+            if (LIKELY(wRIdx < committed)) {
+                HelixRegion *wr = &heap->regions[wRIdx];
+                HelixRegionState wst = (HelixRegionState)atomic_load_explicit(
+                    &wr->state, memory_order_relaxed);
+                uint32_t wFlags = atomic_load_explicit(&wr->regionFlags,
+                                                       memory_order_relaxed);
+                if ((wst == HELIX_REGION_OLD ||
+                     wst == HELIX_REGION_HUMONGOUS_START ||
+                     wst == HELIX_REGION_HUMONGOUS_CONT) &&
+                    (wFlags & (HELIX_REGION_FLAG_YOUNG_EAGER |
+                               HELIX_REGION_FLAG_RAW_PTR)) == 0U &&
+                    (wst != HELIX_REGION_OLD ||
+                     w < atomic_load_explicit(&wr->top,
+                                              memory_order_relaxed))) {
+                    entry->youngCleanHandle =
+                        HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN;
+                    entry->youngPinR0 = wRIdx;
+                    entry->youngPinR1 = UINT32_MAX;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // Parallel lock-free STW pre-resolution of `specialObjects[startIdx..endIdx)`
 // (`HELIX_TASK_STW_PRUNE_SPECIALS`, zero malloc inside STW): workers chase cold
 // object headers & region states in disjoint 64-entry batches without holding
@@ -1456,6 +1516,7 @@ void helix_workerStwPruneSpecials(HelixHeap *heap, int workerId) {
     const uint8_t pinDomainMask = st->pinDomainMask;
     const bool pruneUnforwarded = st->pruneUnforwarded;
     const bool isOldMarkPrune = st->isOldMarkPrune;
+    const uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint64_t localUnits = 0ULL;
 
     for (;;) {
@@ -1469,7 +1530,9 @@ void helix_workerStwPruneSpecials(HelixHeap *heap, int workerId) {
             end = endIdx;
         }
         for (size_t i = start; i < end; i++) {
-            if (i + 8U < end && entries[i + 8U].obj != NULL) {
+            if (i + 8U < end && entries[i + 8U].obj != NULL &&
+                entries[i + 8U].youngCleanHandle !=
+                    HELIX_SPECIAL_IMMUTABLE_YOUNG_CLEAN) {
                 HelixSwar_PrefetchReadL1(entries[i + 8U].obj);
             }
             Object *obj = entries[i].obj;
@@ -1523,9 +1586,8 @@ void helix_workerStwPruneSpecials(HelixHeap *heap, int workerId) {
                 }
             }
             if (resolved != NULL &&
-                !helixIsResumedObjectTracerOwner(resolved) &&
-                !HelixObject_IsPermanentOffHeapImmutableRawPtr(
-                    heap->heapBase, heap->heapMaxBytes, resolved)) {
+                helixKeepAndPreCacheSpecialPruneSTW(heap, committed, resolved,
+                                                    &entries[i])) {
                 if (isOldMarkPrune) {
                     entries[i].oldMarkScannedHandle = NULL;
                 }
@@ -1553,7 +1615,7 @@ void helix_workerStwPruneSpecials(HelixHeap *heap, int workerId) {
 void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
                                            bool pruneUnforwarded,
                                            uint8_t pinDomainMask) {
-    size_t flushed = HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
+    size_t flushed = HelixHeap_FlushAllMutatorSpecialBufsSTWEx(heap, true);
     helix_mutex_lock(&heap->specialObjectsLock);
     size_t oldCount = heap->specialObjectCount;
     HelixSpecialEntry *snapEntries = heap->specialObjects;
@@ -1646,6 +1708,7 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
             }
         }
     } else {
+        const uint32_t committed = HelixHeap_CommittedRegions(heap);
         for (size_t i = startIdx; i < oldCount; i++) {
             HelixSpecialEntry entry = snapEntries[i];
             Object *obj = entry.obj;
@@ -1691,10 +1754,8 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
             } else {
                 resolved = obj;
             }
-            if (resolved != NULL &&
-                !helixIsResumedObjectTracerOwner(resolved) &&
-                !HelixObject_IsPermanentOffHeapImmutableRawPtr(
-                    heap->heapBase, heap->heapMaxBytes, resolved)) {
+            if (resolved != NULL && helixKeepAndPreCacheSpecialPruneSTW(
+                                        heap, committed, resolved, &entry)) {
                 entry.obj = resolved;
                 uint32_t dstR =
                     HelixHeap_RegionIndex(heap, (uintptr_t)resolved);
@@ -2308,7 +2369,7 @@ runStwRootScanParallel(HelixHeap *heap, bool pinRegions, bool scanSpecials,
     uint64_t prevResumedSpecials = (uint64_t)atomic_load_explicit(
         &heap->stwResumedSpecials, memory_order_relaxed);
     if (scanSpecials) {
-        HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
+        HelixHeap_FlushAllMutatorSpecialBufsSTWEx(heap, true);
         atomic_store_explicit(&heap->stwResumedSpecials, 0U,
                               memory_order_relaxed);
         atomic_store_explicit(&heap->stwResumedOldPrefixSpecials, 0U,

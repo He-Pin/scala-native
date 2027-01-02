@@ -14,6 +14,7 @@
 #include <string.h>
 
 #if defined(HELIX_WM_SUPPORTED)
+#include "HelixBarrier.h"
 #include "HelixCollector.h"
 #include "HelixCollectorInternal.h"
 #include "HelixFrameWalk.h"
@@ -780,6 +781,10 @@ static void helixWmHeal(HelixHeap *heap, HelixMutatorThread *thread,
     }
     if (marks) {
         HelixLocalStack_Flush(&roots);
+    }
+    if (movesYoung) {
+        // Lets the workers trace the copies now instead of in the next pause.
+        HelixBarrier_FlushMutatorYoungLvb(heap, HelixMutatorThread_Current());
     }
     if (isLast) {
         if (movesYoung && thread->wmOldSince != 0) {

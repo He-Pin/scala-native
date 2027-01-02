@@ -13567,11 +13567,16 @@ class HelixLoweringTest extends CodeGenSpec {
   @Test def helixColdLazyInitAndCompactCompressedRefHelpers(): Unit = {
     val sources = Map(
       "Main.scala" ->
-        """import scala.scalanative.unsafe._
+        """import java.util.concurrent.atomic.AtomicInteger
+          |import java.util.concurrent.locks.LockSupport
+          |import scala.scalanative.unsafe._
           |
           |final class ColdBox(var a: AnyRef, var b: AnyRef)
           |
           |final class LazyHost(seed: ColdBox, extra: AnyRef) {
+          |  @volatile var volCount: Int = 64
+          |  val atomicCount = new AtomicInteger(64)
+          |
           |  lazy val simpleLazy: ColdBox = {
           |    val cur = seed.a
           |    seed.b = cur
@@ -13585,6 +13590,34 @@ class HelixLoweringTest extends CodeGenSpec {
           |      val x = seed.a
           |      if (x != null) acc += 1
           |      i += 1
+          |    }
+          |    acc
+          |  }
+          |
+          |  lazy val volatileLoopLazy: Int = {
+          |    var acc = 0
+          |    while (volCount > 0) {
+          |      val cur = volCount
+          |      volCount = cur - 1
+          |      val box = new ColdBox(seed, extra)
+          |      if (box.a != null) acc += 1
+          |    }
+          |    acc
+          |  }
+          |
+          |  lazy val atomicLoopLazy: Int = {
+          |    var acc = 0
+          |    var done = false
+          |    while (!done) {
+          |      val cur = atomicCount.get()
+          |      if (cur <= 0) {
+          |        done = true
+          |      } else if (atomicCount.compareAndSet(cur, cur - 1)) {
+          |        val box = new ColdBox(seed, extra)
+          |        if (box.b != null) acc += 1
+          |      } else {
+          |        LockSupport.parkNanos(1L)
+          |      }
           |    }
           |    acc
           |  }
@@ -13607,6 +13640,8 @@ class HelixLoweringTest extends CodeGenSpec {
           |    val h = new LazyHost(b, new Object)
           |    println(h.simpleLazy.b)
           |    println(h.loopingLazy)
+          |    println(h.volatileLoopLazy)
+          |    println(h.atomicLoopLazy)
           |    if (args.length == 777) failWithStore(b, new Object)
           |    if (args.length == 888) {
           |      val p = stackalloc[Byte](8)
@@ -13725,6 +13760,9 @@ class HelixLoweringTest extends CodeGenSpec {
       }
       val simpleLazyOpt = lazyDefns.find(_.name.show.contains("simpleLazy"))
       val loopingLazyOpt = lazyDefns.find(_.name.show.contains("loopingLazy"))
+      val volatileLazyOpt =
+        lazyDefns.find(_.name.show.contains("volatileLoopLazy"))
+      val atomicLazyOpt = lazyDefns.find(_.name.show.contains("atomicLoopLazy"))
       assertTrue(
         "Expected standalone simpleLazy initializer defn",
         simpleLazyOpt.isDefined
@@ -13732,6 +13770,14 @@ class HelixLoweringTest extends CodeGenSpec {
       assertTrue(
         "Expected standalone loopingLazy initializer defn",
         loopingLazyOpt.isDefined
+      )
+      assertTrue(
+        "Expected standalone volatileLoopLazy initializer defn",
+        volatileLazyOpt.isDefined
+      )
+      assertTrue(
+        "Expected standalone atomicLoopLazy initializer defn",
+        atomicLazyOpt.isDefined
       )
       simpleLazyOpt.foreach { sOrig =>
         val hotBlocks = AllocationFastPath.computeHotLoopBlocks(
@@ -13789,6 +13835,32 @@ class HelixLoweringTest extends CodeGenSpec {
           s"loopingLazy (${lLow.name.show}) lowered IR must preserve its nested user compute loop as hot (got ${lLowHotBlocks.size})",
           lLowHotBlocks.nonEmpty
         )
+      }
+      Seq(
+        "volatileLoopLazy" -> volatileLazyOpt,
+        "atomicLoopLazy" -> atomicLazyOpt
+      ).foreach {
+        case (label, optDefn) =>
+          optDefn.foreach { origD =>
+            val origHot = AllocationFastPath.computeHotLoopBlocks(
+              origD,
+              nir.ControlFlow.Graph(origD.insts)
+            )
+            assertTrue(
+              s"$label (${origD.name.show}) must preserve its nested user volatile/atomic loop as hot pre-lowering (got ${origHot.size})",
+              origHot.nonEmpty
+            )
+            val lowD = findDefn(loweredDefns, _.name == origD.name)
+            HelixBarrierVerifier.verify(lowD, origD.insts, lowD.insts)
+            val lowHot = AllocationFastPath.computeHotLoopBlocks(
+              lowD,
+              nir.ControlFlow.Graph(lowD.insts)
+            )
+            assertTrue(
+              s"$label (${lowD.name.show}) must preserve its nested user volatile/atomic loop as hot post-lowering (got ${lowHot.size})",
+              lowHot.nonEmpty
+            )
+          }
       }
 
       // 4. Direct synthetic regression tests for `AllocationFastPath.computeHotLoopBlocks`:
@@ -13949,6 +14021,170 @@ class HelixLoweringTest extends CodeGenSpec {
             _.id == retryHdr
           )
         )
+
+        // (c) Synthetic objCAS LazyVals outer loop (`LazyVals$Evaluating$` /
+        //     `LazyVals$Waiting`) + inner user `@volatile`/CAS/`LockSupport`
+        //     loop: outer LazyVals loop MUST be stripped while the inner user
+        //     volatile/CAS/LockSupport loop MUST remain hot.
+        val objCasEntry = fresh()
+        val objCasRetry = fresh()
+        val objCasUser = fresh()
+        val objCasExit = fresh()
+        val selfParam = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val otherPtr = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val evalMod = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val slotPtr = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val curVal = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val isEval = nir.Val.Local(fresh(), nir.Type.Bool)
+        val condUser = nir.Val.Local(fresh(), nir.Type.Bool)
+        val lockSupportPark = nir.Val.Global(
+          nir.Global.Member(
+            nir.Global.Top("java.util.concurrent.locks.LockSupport"),
+            nir.Sig.Method("parkNanos", Seq(nir.Type.Long, nir.Type.Unit))
+          ),
+          nir.Type.Ptr
+        )
+        val objCasInsts = Seq(
+          nir.Inst.Label(objCasEntry, Seq(selfParam, otherPtr)),
+          nir.Inst.Let(
+            evalMod.id,
+            nir.Op.Module(nir.Global.Top("scala.runtime.LazyVals$Evaluating$")),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            slotPtr.id,
+            nir.Op.Elem(
+              nir.Type.Ptr,
+              selfParam,
+              Seq(nir.Val.Int(0), nir.Val.Int(1))
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Jump(nir.Next.Label(objCasRetry, Nil)),
+          nir.Inst.Label(objCasRetry, Nil),
+          nir.Inst.Let(
+            curVal.id,
+            nir.Op.Load(
+              nir.Type.Ptr,
+              slotPtr,
+              Some(nir.MemoryOrder.Acquire)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            isEval.id,
+            nir.Op.Comp(nir.Comp.Ieq, nir.Type.Ptr, curVal, evalMod),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            isEval,
+            nir.Next.Label(objCasRetry, Nil),
+            nir.Next.Label(objCasUser, Nil)
+          ),
+          nir.Inst.Label(objCasUser, Nil),
+          nir.Inst.Let(
+            fresh(),
+            nir.Op.Load(
+              nir.Type.Int,
+              otherPtr,
+              Some(nir.MemoryOrder.Acquire)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fresh(),
+            nir.Op.CmpXchg(
+              nir.Type.Int,
+              otherPtr,
+              nir.Val.Int(0),
+              nir.Val.Int(1),
+              weak = false,
+              nir.Val.Int(nir.MemoryOrder.Value.AcqRel),
+              nir.Val.Int(nir.MemoryOrder.Value.Acquire)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fresh(),
+            nir.Op.Call(
+              nir.Type.Function(Seq(nir.Type.Long), nir.Type.Unit),
+              lockSupportPark,
+              Seq(nir.Val.Long(1L))
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            condUser.id,
+            nir.Op
+              .Comp(nir.Comp.Ieq, nir.Type.Int, nir.Val.Int(0), nir.Val.Int(0)),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            condUser,
+            nir.Next.Label(objCasUser, Nil),
+            nir.Next.Label(objCasExit, Nil)
+          ),
+          nir.Inst.Label(objCasExit, Nil),
+          nir.Inst.Ret(nir.Val.Int(3))
+        )
+        val objCasDefn = nir.Defn.Define(
+          nir.Attrs.None,
+          lzyName,
+          nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr), nir.Type.Int),
+          objCasInsts
+        )
+        val objCasHot = AllocationFastPath.computeHotLoopBlocks(
+          objCasDefn,
+          nir.ControlFlow.Graph(objCasInsts)
+        )
+        assertTrue(
+          "objCAS outer LazyVals retry loop must be stripped while inner user volatile/CmpXchg/LockSupport loop stays hot",
+          objCasHot.exists(_.id == objCasUser) && !objCasHot.exists(
+            _.id == objCasRetry
+          )
+        )
+      }
+    }
+
+    // 5. Single-threaded build regression: user `@volatile`/atomic loops inside
+    //    `$lzyINIT*` must remain hot even without an outer multithreaded CAS loop.
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withBaseName("MainST")
+        .withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(false)
+        .withOptimize(true)
+        .withGarbageCollectorConfig(_.withCompressedReferences(true))
+    ) { (config, optimized) =>
+      val proxies =
+        GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+      implicit val platform: PlatformInfo = PlatformInfo(config)
+      implicit val metadata: Metadata =
+        new Metadata(optimized, config, proxies)
+      val origST = Generate(
+        build.ScalaNative.encodedMainClass(config),
+        optimized.defns ++ proxies
+      )
+      val lazyST = origST.collect {
+        case d: nir.Defn.Define
+            if d.name.sig.isMethod && AllocationFastPath.isLazyInitSig(
+              d.name.sig
+            ) =>
+          d
+      }
+      Seq("volatileLoopLazy", "atomicLoopLazy").foreach { label =>
+        lazyST.find(_.name.show.contains(label)).foreach { d =>
+          val hot = AllocationFastPath.computeHotLoopBlocks(
+            d,
+            nir.ControlFlow.Graph(d.insts)
+          )
+          assertTrue(
+            s"Single-threaded $label (${d.name.show}) must preserve user volatile/atomic loop as hot",
+            hot.nonEmpty
+          )
+        }
       }
     }
   }

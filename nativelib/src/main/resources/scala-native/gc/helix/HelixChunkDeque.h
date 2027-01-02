@@ -43,8 +43,12 @@
 typedef struct HelixChunkDequeSlot {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int_fast64_t top;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int_fast64_t bottom;
-    // Owner-private P2C PRNG state on `bottom`'s cache line (0 extra bytes).
+    // Owner-private P2C PRNG state and shadow-cached `top` on `bottom`'s cache
+    // line (0 extra cache lines; avoids cross-core `top` acquire loads on
+    // non-full owner pushes while preserving RC11 acquire happens-before on
+    // wraparound).
     uint64_t p2cRng;
+    int64_t cachedTop;
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(HelixWorkChunk *) buf[HELIX_CL_CAP];
 } HelixChunkDequeSlot;
 
@@ -93,6 +97,7 @@ static inline void HelixChunkDequePool_ResetAll(HelixChunkDequePool *pool,
         }
         atomic_store_explicit(&s->top, 0, memory_order_relaxed);
         atomic_store_explicit(&s->bottom, 0, memory_order_relaxed);
+        s->cachedTop = 0;
     }
     HelixChunkDequePool_ResetMetadata(pool);
 }
@@ -168,10 +173,13 @@ static inline void HelixChunkDeque_Push(HelixChunkDequePool *pool, int slotIdx,
     }
     HelixChunkDequeSlot *s = &pool->slots[slotIdx];
     int64_t b = atomic_load_explicit(&s->bottom, memory_order_relaxed);
-    int64_t t = atomic_load_explicit(&s->top, memory_order_acquire);
-    if (UNLIKELY(b - t >= (int64_t)HELIX_CL_CAP)) {
-        HelixWorkQueue_PushChunk(overflowQueue, chunk);
-        return;
+    if (UNLIKELY(b - s->cachedTop >= (int64_t)HELIX_CL_CAP)) {
+        int64_t t = atomic_load_explicit(&s->top, memory_order_acquire);
+        s->cachedTop = t;
+        if (UNLIKELY(b - t >= (int64_t)HELIX_CL_CAP)) {
+            HelixWorkQueue_PushChunk(overflowQueue, chunk);
+            return;
+        }
     }
     atomic_store_explicit(&s->buf[b & HELIX_CL_MASK], chunk,
                           memory_order_relaxed);

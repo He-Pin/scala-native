@@ -654,25 +654,70 @@ typedef struct HelixArraySlice {
 #define HELIX_ARRAY_SLICE_CHUNK_SIZE 64U
 #define HELIX_ARRAY_SLICE_FREE_CHUNK_CAP 64U
 
+#ifdef HELIX_WORK_QUEUE_TEST_OVERRIDES
+#define HELIX_ARRAY_SLICE_RING_CAP 4U
+#elif defined(SCALANATIVE_GC_HELIX_NO_MMU) || (UINTPTR_MAX == UINT32_MAX)
+#define HELIX_ARRAY_SLICE_RING_CAP 8U
+#else
+#define HELIX_ARRAY_SLICE_RING_CAP 64U
+#endif
+#define HELIX_ARRAY_SLICE_RING_MASK (HELIX_ARRAY_SLICE_RING_CAP - 1U)
+_Static_assert((HELIX_ARRAY_SLICE_RING_CAP & HELIX_ARRAY_SLICE_RING_MASK) == 0U,
+               "HELIX_ARRAY_SLICE_RING_CAP must be a power of two");
+
+typedef struct HelixArraySliceRingSlot {
+    atomic_size_t seq;
+    HelixArraySlice item;
+} HelixArraySliceRingSlot;
+
 typedef struct HelixArraySliceChunk {
     HelixArraySlice items[HELIX_ARRAY_SLICE_CHUNK_SIZE];
     size_t count;
     struct HelixArraySliceChunk *next;
 } HelixArraySliceChunk;
 
+// Lock-free bounded MPMC sequence ring (Vyukov / io_uring head/tail cache-line
+// isolation) with lossless mutex-guarded overflow chunks for rare >64-slice
+// bursts. Steady-state multi-core huge `Object[]` bisection runs 100% lock-free
+// and allocation-free with explicit field copies (GenMC-safe, zero memcpy).
 typedef struct HelixArraySliceQueue {
-    helix_mutex_t lock;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t ringTail;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t ringHead;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t sliceCount;
+    atomic_size_t overflowCount;
+    _Alignas(HELIX_CACHE_LINE_SIZE)
+        HelixArraySliceRingSlot ring[HELIX_ARRAY_SLICE_RING_CAP];
+    _Alignas(HELIX_CACHE_LINE_SIZE) helix_mutex_t lock;
     HelixArraySliceChunk *head;
     HelixArraySliceChunk *freeList;
-    atomic_size_t sliceCount;
     size_t freeChunkCount;
 } HelixArraySliceQueue;
 
+static inline void helixArraySliceCopy(HelixArraySlice *dst,
+                                       const HelixArraySlice *src) {
+    dst->array = src->array;
+    dst->startIdx = src->startIdx;
+    dst->endIdx = src->endIdx;
+    dst->srcRegion = src->srcRegion;
+    dst->flags = src->flags;
+}
+
 static inline void HelixArraySliceQueue_Init(HelixArraySliceQueue *q) {
+    atomic_init(&q->ringTail, 0U);
+    atomic_init(&q->ringHead, 0U);
+    atomic_init(&q->sliceCount, 0U);
+    atomic_init(&q->overflowCount, 0U);
+    for (size_t i = 0U; i < HELIX_ARRAY_SLICE_RING_CAP; i++) {
+        atomic_init(&q->ring[i].seq, i);
+        q->ring[i].item.array = NULL;
+        q->ring[i].item.startIdx = 0U;
+        q->ring[i].item.endIdx = 0U;
+        q->ring[i].item.srcRegion = 0U;
+        q->ring[i].item.flags = 0U;
+    }
     helix_mutex_init(&q->lock);
     q->head = NULL;
     q->freeList = NULL;
-    atomic_init(&q->sliceCount, 0U);
     q->freeChunkCount = 0U;
 }
 
@@ -684,9 +729,69 @@ static inline bool HelixArraySliceQueue_IsEmpty(const HelixArraySliceQueue *q) {
     return HelixArraySliceQueue_Count(q) == 0U;
 }
 
+static inline bool helixArraySliceRingTryPush(HelixArraySliceQueue *q,
+                                              const HelixArraySlice *slice) {
+    size_t pos = atomic_load_explicit(&q->ringTail, memory_order_relaxed);
+    for (;;) {
+        HelixArraySliceRingSlot *s =
+            &q->ring[pos & HELIX_ARRAY_SLICE_RING_MASK];
+        size_t seq = atomic_load_explicit(&s->seq, memory_order_acquire);
+        intptr_t diff = (intptr_t)seq - (intptr_t)pos;
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &q->ringTail, &pos, pos + 1U, memory_order_relaxed,
+                    memory_order_relaxed)) {
+                helixArraySliceCopy(&s->item, slice);
+                // Publish `sliceCount++` (`seq_cst`) strictly BEFORE opening
+                // `s->seq = pos + 1` (`release`) so consumers observing the
+                // slot never underflow `sliceCount` and Dekker termination
+                // rendezvous stays lossless under RC11/ARMv8.
+                atomic_fetch_add_explicit(&q->sliceCount, 1U,
+                                          memory_order_seq_cst);
+                atomic_store_explicit(&s->seq, pos + 1U, memory_order_release);
+                return true;
+            }
+        } else if (diff < 0) {
+            return false;
+        } else {
+            pos = atomic_load_explicit(&q->ringTail, memory_order_relaxed);
+        }
+    }
+}
+
+static inline bool helixArraySliceRingTryPop(HelixArraySliceQueue *q,
+                                             HelixArraySlice *outSlice) {
+    size_t pos = atomic_load_explicit(&q->ringHead, memory_order_relaxed);
+    for (;;) {
+        HelixArraySliceRingSlot *s =
+            &q->ring[pos & HELIX_ARRAY_SLICE_RING_MASK];
+        size_t seq = atomic_load_explicit(&s->seq, memory_order_acquire);
+        intptr_t diff = (intptr_t)seq - (intptr_t)(pos + 1U);
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &q->ringHead, &pos, pos + 1U, memory_order_relaxed,
+                    memory_order_relaxed)) {
+                helixArraySliceCopy(outSlice, &s->item);
+                atomic_fetch_sub_explicit(&q->sliceCount, 1U,
+                                          memory_order_acq_rel);
+                atomic_store_explicit(&s->seq, pos + HELIX_ARRAY_SLICE_RING_CAP,
+                                      memory_order_release);
+                return true;
+            }
+        } else if (diff < 0) {
+            return false;
+        } else {
+            pos = atomic_load_explicit(&q->ringHead, memory_order_relaxed);
+        }
+    }
+}
+
 static inline void HelixArraySliceQueue_Push(HelixArraySliceQueue *q,
                                              HelixArraySlice slice) {
     if (slice.array == NULL || slice.startIdx >= slice.endIdx) {
+        return;
+    }
+    if (helixArraySliceRingTryPush(q, &slice)) {
         return;
     }
     HelixArraySliceChunk *discard = NULL;
@@ -721,8 +826,9 @@ static inline void HelixArraySliceQueue_Push(HelixArraySliceQueue *q,
             }
         }
     }
-    c->items[c->count++] = slice;
-    atomic_fetch_add_explicit(&q->sliceCount, 1U, memory_order_release);
+    helixArraySliceCopy(&c->items[c->count++], &slice);
+    atomic_fetch_add_explicit(&q->sliceCount, 1U, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&q->overflowCount, 1U, memory_order_release);
     helix_mutex_unlock(&q->lock);
     if (discard != NULL) {
         HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, discard,
@@ -735,13 +841,20 @@ static inline bool HelixArraySliceQueue_Pop(HelixArraySliceQueue *q,
     if (HelixArraySliceQueue_Count(q) == 0U) {
         return false;
     }
+    if (helixArraySliceRingTryPop(q, outSlice)) {
+        return true;
+    }
+    if (atomic_load_explicit(&q->overflowCount, memory_order_acquire) == 0U) {
+        return false;
+    }
     HelixArraySliceChunk *toFree = NULL;
     bool got = false;
     helix_mutex_lock(&q->lock);
     HelixArraySliceChunk *c = q->head;
     if (c != NULL && c->count > 0U) {
-        *outSlice = c->items[--c->count];
+        helixArraySliceCopy(outSlice, &c->items[--c->count]);
         got = true;
+        atomic_fetch_sub_explicit(&q->overflowCount, 1U, memory_order_release);
         atomic_fetch_sub_explicit(&q->sliceCount, 1U, memory_order_release);
         if (c->count == 0U) {
             q->head = c->next;
@@ -773,10 +886,16 @@ static inline void HelixArraySliceQueue_Clear(HelixArraySliceQueue *q) {
 // invoking `free()` after multi-threaded `fork()`.
 static inline void
 HelixArraySliceQueue_ResetAfterFork(HelixArraySliceQueue *q) {
+    atomic_store_explicit(&q->ringTail, 0U, memory_order_relaxed);
+    atomic_store_explicit(&q->ringHead, 0U, memory_order_relaxed);
+    atomic_store_explicit(&q->sliceCount, 0U, memory_order_relaxed);
+    atomic_store_explicit(&q->overflowCount, 0U, memory_order_relaxed);
+    for (size_t i = 0U; i < HELIX_ARRAY_SLICE_RING_CAP; i++) {
+        atomic_store_explicit(&q->ring[i].seq, i, memory_order_relaxed);
+    }
     helix_mutex_init(&q->lock);
     q->head = NULL;
     q->freeList = NULL;
-    atomic_store_explicit(&q->sliceCount, 0U, memory_order_relaxed);
     q->freeChunkCount = 0U;
 }
 
@@ -797,7 +916,10 @@ static inline void HelixArraySliceQueue_Destroy(HelixArraySliceQueue *q) {
     }
     q->head = NULL;
     q->freeList = NULL;
+    atomic_store_explicit(&q->ringTail, 0U, memory_order_relaxed);
+    atomic_store_explicit(&q->ringHead, 0U, memory_order_relaxed);
     atomic_store_explicit(&q->sliceCount, 0U, memory_order_relaxed);
+    atomic_store_explicit(&q->overflowCount, 0U, memory_order_relaxed);
     q->freeChunkCount = 0U;
     helix_mutex_destroy(&q->lock);
 }

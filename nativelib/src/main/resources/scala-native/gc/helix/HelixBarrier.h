@@ -57,6 +57,14 @@ void HelixBarrier_FlushMutatorOldLvb(HelixHeap *heap, MutatorThread *mutator);
 // Finish-Group-g STW before draining `oldLvbCopyQueue`).
 void HelixBarrier_FlushAllMutatorOldLvb(HelixHeap *heap);
 
+// Drain a mutator's cold-tail Young LVB To-Space copy batch buffer into global
+// `heap->youngWorkQueue` (lock-free MPSC chunk push when count >= 2).
+void HelixBarrier_FlushMutatorYoungLvb(HelixHeap *heap, MutatorThread *mutator);
+
+// Flush all mutators' Young LVB copy batch buffers (called inside STW
+// Finish-Young / Window-B drain before draining `youngWorkQueue`).
+void HelixBarrier_FlushAllMutatorYoungLvb(HelixHeap *heap);
+
 // LLVM fast-path slow entrypoints (extern C symbols declared in Lower.injects).
 // Marked NOINLINE so LTO never inlines thread-local accesses into suspending
 // virtual-thread / continuation frames (see PR #5799 / #5149).

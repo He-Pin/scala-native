@@ -2256,6 +2256,7 @@ static void drainYoungWindowBInStw(HelixHeap *heap, uint32_t *outWorkers,
     uint32_t maxWorkers = 0U;
     size_t totalChunks = 0U;
     for (;;) {
+        HelixBarrier_FlushAllMutatorYoungLvb(heap);
         bool hasDeque = (heap->youngWorkDeque != NULL &&
                          HelixChunkDequePool_HasWork(heap->youngWorkDeque));
         if (UNLIKELY(hasDeque)) {
@@ -4936,6 +4937,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                              memory_order_relaxed) != 0U) {
                         nlEntries[k] |= 0x40000000U;
                     }
+                    hasPrunedNonLeaf = true;
                 }
             }
         } else {
@@ -4964,6 +4966,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     if (anyLive) {
                         nlEntries[k] |= 0x40000000U;
                     }
+                    hasPrunedNonLeaf = true;
                 }
             }
         }
@@ -4971,7 +4974,6 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, f2aItems,
                                 (size_t)nlCount * sizeof(HelixStwPruneF2aItem));
         }
-        hasPrunedNonLeaf = (nlCount > 0U && !hasLateRescue);
     }
 
     // Finalize external `weakSlotRegions` strictly AFTER Window-B (when

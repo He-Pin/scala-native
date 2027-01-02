@@ -135,6 +135,15 @@ typedef struct HelixOldLvbBuffer {
     size_t count;
 } HelixOldLvbBuffer;
 
+// Cold-tail thread-local batch buffer for concurrent Young LVB To-Space copies
+// (doorbell-batches 32 items into a single lock-free MPSC stripe push,
+// eliminating single-item `youngWorkQueue.pushLock` mutex contention across
+// mutators while keeping hot allocation cache line 0..63 untouched).
+typedef struct HelixYoungLvbBuffer {
+    void *items[HELIX_YOUNG_LVB_BUF_CAPACITY];
+    size_t count;
+} HelixYoungLvbBuffer;
+
 #define HELIX_MUTATOR_SPECIAL_BUF_CAP 128U
 
 // Packed 64-bit mutator allocation-stall deadline & exemption word:
@@ -281,6 +290,7 @@ typedef struct HelixMutatorThread {
     HelixAllocBuffer leafTlab;
     HelixYoungPlabSet youngCopyPlabs;
     HelixOldLvbBuffer oldLvbBuf;
+    HelixYoungLvbBuffer youngLvbBuf;
     // Thread-local staging buffer for virtual-thread SuspendedStacks owners
     // registered via `scalanative_GC_trace_owned`: active ping-pong VTs resume
     // and compact out locally in L1 with zero global mutex contention.
@@ -657,6 +667,7 @@ HelixMutatorThread_LoadAsanFakeStack(const MutatorThread *self) {
 NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
                                              GC_MutatorThreadState newState);
 NOINLINE void HelixMutatorThread_PreFlushSatbSlow(MutatorThread *self);
+NOINLINE void HelixMutatorThread_PreFlushYoungLvbSlow(MutatorThread *self);
 
 // Zero-overhead thread-local fast-gate for flushing buffered SATB entries
 // before transitioning a Managed mutator into Unmanaged runtime waits or bulk
@@ -669,6 +680,19 @@ static inline void HelixMutatorThread_PreFlushSatb(MutatorThread *self) {
                      GC_MutatorThreadState_Managed &&
                  self->satb.count > 0U)) {
         HelixMutatorThread_PreFlushSatbSlow(self);
+    }
+}
+
+// Zero-overhead thread-local fast-gate for flushing buffered Young LVB To-Space
+// copies before entering Unmanaged waits so concurrent Young workers drain
+// reachable subgraphs outside STW rather than leaving them stranded until
+// Finish-Young STW.
+static inline void HelixMutatorThread_PreFlushYoungLvb(MutatorThread *self) {
+    if (UNLIKELY(self != NULL &&
+                 atomic_load_explicit(&self->state, memory_order_relaxed) ==
+                     GC_MutatorThreadState_Managed &&
+                 self->youngLvbBuf.count > 0U)) {
+        HelixMutatorThread_PreFlushYoungLvbSlow(self);
     }
 }
 NOINLINE MutatorThread *HelixMutatorThread_Current(void);
@@ -719,6 +743,7 @@ static inline void HelixMutator_SafeYieldBackoff(bool callerIsMutator) {
         atomic_load_explicit(&self->state, memory_order_relaxed) ==
             GC_MutatorThreadState_Managed) {
         HelixMutatorThread_PreFlushSatb(self);
+        HelixMutatorThread_PreFlushYoungLvb(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
         switched = true;
     }
