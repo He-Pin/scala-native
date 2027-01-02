@@ -1594,9 +1594,12 @@ static NOINLINE void checkListedSlotMarksPinned(void **value) {
     assert(HelixPreciseRootList_Push(&listed, value, word, (Object *)word,
                                      false, NULL, 0U));
     const size_t granule = HelixHeap_GranuleIndex(&helixHeap, word);
-    _Atomic(uint8_t) *tag =
-        (_Atomic(uint8_t) *)&helixHeap
-            .csetTable[HelixHeap_RegionIndex(&helixHeap, word)];
+    const uint32_t id = HelixHeap_RegionIndex(&helixHeap, word);
+    HelixRegion *region = &helixHeap.regions[id];
+    _Atomic(uint8_t) *tag = (_Atomic(uint8_t) *)&helixHeap.csetTable[id];
+    // A collection sets the flag before it gives a region this tag.
+    assert(!HelixRegion_HasFlag(region, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY));
+    HelixRegion_SetFlag(region, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY);
     const uint8_t savedTag = atomic_exchange(tag, HELIX_CSET_YOUNG_PINNED);
     HelixBitmap_ClearBitAtomic(&helixHeap.youngPinLiveBitmap, granule);
     assert(HelixRoots_RelocatePreciseRootSlotsSTW(&helixHeap, &listed, false) ==
@@ -1605,6 +1608,7 @@ static NOINLINE void checkListedSlotMarksPinned(void **value) {
     HelixBitmap_ClearBitAtomic(&helixHeap.youngPinLiveBitmap, granule);
     assert((uintptr_t)*value == word);
     atomic_store(tag, savedTag);
+    HelixRegion_ClearFlag(region, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY);
     HelixPreciseRootList_Destroy(&listed);
 }
 
