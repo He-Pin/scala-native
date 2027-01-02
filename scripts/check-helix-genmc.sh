@@ -139,6 +139,8 @@ KERNELS=(
   "full_stw_cset_dekker_dpor.c"
   "lazyvals_wait_wake_dpor.c"
   "young_crdt_skip_dpor.c"
+  "array_slice_queue_dpor.c"
+  "unmanaged_evac_dekker_dpor.c"
 )
 if [[ "${#KERNELS[@]}" -eq 0 ]]; then
   echo "ERROR: KERNELS list is empty (vacuous GenMC configuration)!" >&2
@@ -694,6 +696,7 @@ for model in "${PARSED_MODELS[@]}"; do
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "young_pinned_exact_trace_dpor.c (early specialObjects prune before Phase F2a)" "young_pinned_exact_trace_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_EARLY_SPECIAL_PRUNE=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "full_stw_cset_dekker_dpor.c (missing Full-STW Unmanaged evac exclusion)" "full_stw_cset_dekker_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_EVAC_EXCLUSION=1
   register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "full_stw_cset_dekker_dpor.c (missing Full-STW pin-gate reader drain)" "full_stw_cset_dekker_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_GATE_DRAIN=1
+  register_genmc_task 500 check_gate_a_one "$model" "$model_upper" "array_slice_queue_dpor.c (reversed sliceCount -> overflowCount publication)" "array_slice_queue_dpor.c" 1 -- -DHELIX_GENMC_BROKEN_OVERFLOW_ORDER=1
 
   add_header "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="
   for k in "${KERNELS[@]}"; do

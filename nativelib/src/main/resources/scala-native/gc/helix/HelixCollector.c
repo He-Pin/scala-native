@@ -492,7 +492,9 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                 HelixSpecialBatchBuf *batchBuf =
                     (youngCtx != NULL) ? youngCtx->specialBatch : NULL;
                 bool useMutatorBuf =
-                    (batchBuf == NULL && currentMutatorThread != NULL);
+                    (batchBuf == NULL &&
+                     HelixMutatorThread_CanUseThreadLocalGcBuffers(
+                         currentMutatorThread));
                 HelixHeap_RegisterRawPtrOwnerIfMovableEx(
                     heap, copy, true, useMutatorBuf, true, batchBuf);
             }
@@ -583,19 +585,31 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                     HelixLocalStack_Push(youngCtx->youngStack, yItem);
                 } else {
                     MutatorThread *self = currentMutatorThread;
-                    // Batch small (<= 64 KiB) mutator Young LVB copies in
-                    // cold-tail `self->youngLvbBuf[32]` so full batches publish
-                    // lock-free into `youngWorkQueue`'s 4 MPSC stripes with
-                    // zero global `pushLock` mutex contention; push large
-                    // (> 64 KiB) pointer arrays directly for immediate worker
-                    // bisection outside STW.
-                    if (self != NULL && size <= (64U * 1024U)) {
+                    // On large or multi-stripe contended heaps, batch small
+                    // (<= 64 KiB) Managed mutator Young LVB copies in cold-tail
+                    // `self->youngLvbBuf[32]` so full batches publish lock-free
+                    // into `youngWorkQueue`'s 4 MPSC stripes with zero global
+                    // `pushLock` contention. On small uncontended heaps
+                    // (`< 512 MiB` and `< 4` stripes), or whenever `!Managed` /
+                    // inside STW / `size > 64 KiB`, push directly onto
+                    // `youngWorkQueue` so concurrent workers drain subgraphs
+                    // immediately outside Finish-Young STW and non-Managed/STW
+                    // paths never touch thread-local buffers.
+                    bool useYoungLvbBatch =
+                        HelixMutatorThread_CanUseThreadLocalGcBuffers(self) &&
+                        size <= (64U * 1024U) &&
+                        (heap->heapMaxBytes >= ((size_t)512U << 20) ||
+                         atomic_load_explicit(
+                             &heap->activeYoungPool.stripeCount,
+                             memory_order_relaxed) >= 4U);
+                    if (useYoungLvbBatch) {
                         if (UNLIKELY(self->youngLvbBuf.count >=
                                      HELIX_YOUNG_LVB_BUF_CAPACITY)) {
                             HelixBarrier_FlushMutatorYoungLvb(heap, self);
                         }
                         self->youngLvbBuf.items[self->youngLvbBuf.count++] =
                             yItem;
+                        self->lvbPendingMask |= HELIX_MUTATOR_PENDING_YOUNG_LVB;
                         if (UNLIKELY(self->youngLvbBuf.count >=
                                      HELIX_YOUNG_LVB_BUF_CAPACITY)) {
                             HelixBarrier_FlushMutatorYoungLvb(heap, self);
@@ -682,17 +696,22 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                 //    referent onto `youngWeakRefQueue` once) before reclaiming
                 //    Young CSet regions.
                 MutatorThread *self = currentMutatorThread;
-                // Push large/medium (> 64 KiB) pointer-bearing copies directly
-                // onto `oldLvbCopyQueue` so Phase 4.3b drains them concurrently
-                // outside STW instead of stranding multi-MiB reference arrays
-                // in per-mutator `oldLvbBuf[32]` until Finish-Group-g STW.
-                if (self != NULL && size <= (64U * 1024U)) {
+                bool canUseMutatorLvb =
+                    HelixMutatorThread_CanUseThreadLocalGcBuffers(self) &&
+                    size <= (64U * 1024U);
+                // Push large/medium (> 64 KiB) pointer-bearing copies (and any
+                // Unmanaged/STW/worker evacuations) directly onto
+                // `oldLvbCopyQueue` so Phase 4.3b drains them concurrently
+                // outside STW and non-Managed callers never race STW buffer
+                // flushes.
+                if (canUseMutatorLvb) {
                     if (UNLIKELY(self->oldLvbBuf.count >=
                                  HELIX_OLD_LVB_BUF_CAPACITY)) {
                         HelixBarrier_FlushMutatorOldLvb(heap, self);
                     }
                     self->oldLvbBuf.items[self->oldLvbBuf.count++] =
                         (void *)copy;
+                    self->lvbPendingMask |= HELIX_MUTATOR_PENDING_OLD_LVB;
                     if (UNLIKELY(self->oldLvbBuf.count >=
                                  HELIX_OLD_LVB_BUF_CAPACITY)) {
                         HelixBarrier_FlushMutatorOldLvb(heap, self);
@@ -711,15 +730,22 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                                       ? (void *)((uintptr_t)copy |
                                                  HELIX_YOUNG_ITEM_VERIFIED_TAG)
                                       : (void *)copy;
+                    bool useWinBYoungBuf =
+                        canUseMutatorLvb &&
+                        (heap->heapMaxBytes >= ((size_t)512U << 20) ||
+                         atomic_load_explicit(
+                             &heap->activeYoungPool.stripeCount,
+                             memory_order_relaxed) >= 4U);
                     if (youngCtx != NULL && youngCtx->youngStack != NULL) {
                         HelixLocalStack_Push(youngCtx->youngStack, yItem);
-                    } else if (self != NULL && size <= (64U * 1024U)) {
+                    } else if (useWinBYoungBuf) {
                         if (UNLIKELY(self->youngLvbBuf.count >=
                                      HELIX_YOUNG_LVB_BUF_CAPACITY)) {
                             HelixBarrier_FlushMutatorYoungLvb(heap, self);
                         }
                         self->youngLvbBuf.items[self->youngLvbBuf.count++] =
                             yItem;
+                        self->lvbPendingMask |= HELIX_MUTATOR_PENDING_YOUNG_LVB;
                         if (UNLIKELY(self->youngLvbBuf.count >=
                                      HELIX_YOUNG_LVB_BUF_CAPACITY)) {
                             HelixBarrier_FlushMutatorYoungLvb(heap, self);

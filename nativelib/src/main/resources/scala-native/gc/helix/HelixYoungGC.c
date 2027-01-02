@@ -1996,7 +1996,7 @@ static void helix_workerYoungEvacImpl(HelixHeap *heap, int workerId,
         }
 
         atomic_fetch_sub_explicit(&heap->youngEvacWorkingWorkers, 1,
-                                  memory_order_acq_rel);
+                                  memory_order_seq_cst);
         bool resumed = false;
         for (;;) {
             if (HelixWorkQueue_ChunkCount(&heap->youngWorkQueue) > 0U ||
@@ -2009,17 +2009,25 @@ static void helix_workerYoungEvacImpl(HelixHeap *heap, int workerId,
                 break;
             }
             if (atomic_load_explicit(&heap->youngEvacWorkingWorkers,
-                                     memory_order_acquire) == 0) {
+                                     memory_order_seq_cst) == 0 &&
+                (!isConcurrent ||
+                 atomic_load_explicit(&heap->youngAssistInFlight,
+                                      memory_order_seq_cst) == 0)) {
                 if (HelixWorkQueue_ChunkCount(&heap->youngWorkQueue) == 0U &&
                     !HelixChunkDequePool_HasWork(heap->youngWorkDeque) &&
                     HelixArraySliceQueue_Count(
                         &heap->youngEvacArraySliceQueue) == 0U) {
+                    if (!isConcurrent ||
+                        atomic_load_explicit(&heap->youngAssistInFlight,
+                                             memory_order_seq_cst) == 0) {
+                        break;
+                    }
+                } else {
+                    atomic_fetch_add_explicit(&heap->youngEvacWorkingWorkers, 1,
+                                              memory_order_acq_rel);
+                    resumed = true;
                     break;
                 }
-                atomic_fetch_add_explicit(&heap->youngEvacWorkingWorkers, 1,
-                                          memory_order_acq_rel);
-                resumed = true;
-                break;
             }
             localStallSpins++;
             if ((localStallSpins & 255U) == 255U) {
@@ -4218,7 +4226,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                  atomic_load_explicit(&self->state, memory_order_relaxed) ==
                      GC_MutatorThreadState_Managed);
             if (wasManaged) {
-                HelixMutatorThread_PreFlushSatb(self);
+                HelixMutatorThread_PreFlushBeforeUnmanaged(self);
                 HelixMutatorThread_SwitchState(self,
                                                GC_MutatorThreadState_Unmanaged);
             }
@@ -4555,6 +4563,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // `HELIX_TASK_STW_YOUNG_DRAIN` (`HelixHeap_RunStwParallelTask` uses
     // non-blocking `trylock` on `taskDispatchLock` and safely falls back to
     // `HELIX_WORKER_ID_FALLBACK` if Old Phase 3 holds the pool).
+    // Quiesce any in-flight Unmanaged/foreign Step-1 CSet evacuations (paired
+    // via `seq_cst` Dekker with `HelixSynchronizer_stopThreads = true`) before
+    // draining final Window-B items so no To-Space copy can land after queues
+    // are drained and From-Space is reclaimed.
+    HelixHeap_WaitUnmanagedEvacQuiesceSTW(heap);
     drainYoungWindowBInStw(heap, &diagFyEvacW, &diagFyEvacChunks);
     // Update movable `StableRef[T]` slots BEFORE rescue and weak/special
     // processing so any newly-discovered non-leaf `HELIX_CSET_YOUNG_PINNED`
@@ -4739,6 +4752,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         atomic_fetch_and_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
             (uint8_t)~HELIX_WEAK_PROC_YOUNG, memory_order_release);
+        HelixHeap_WaitUnmanagedEvacQuiesceSTW(heap);
         drainYoungWindowBInStw(heap, NULL, NULL);
         if (UNLIKELY(youngPinnedTraceCount > 0U)) {
             uint32_t tWordLim = (committedEnd + 63U) >> 6;

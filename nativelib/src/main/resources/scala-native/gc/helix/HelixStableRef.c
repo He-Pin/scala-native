@@ -368,6 +368,19 @@ void HelixStableRef_EvacuateCSetRootsSTW(HelixHeap *heap, uint8_t csetTag) {
     }
     HelixHeap_RetirePlab(heap, &oldPlab);
     HelixHeap_RetirePlab(heap, &oldLeafPlab);
+    // Defense-in-depth: `HelixMutatorThread_CanUseThreadLocalGcBuffers`
+    // already bypasses thread-local LVB buffers during STW (`stopThreads ==
+    // true` or `state == Unmanaged`), and flushing here ensures even synthetic
+    // direct STW unit-test calls never strand evacuated `StableRef` roots in
+    // `currentMutatorThread`'s LVB buffers.
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL) {
+        if (isOldGroup) {
+            HelixBarrier_FlushMutatorOldLvb(heap, self);
+        } else {
+            HelixBarrier_FlushMutatorYoungLvb(heap, self);
+        }
+    }
 }
 
 void HelixStableRef_UpdateForwardedSTW(HelixHeap *heap, uint8_t csetTag,

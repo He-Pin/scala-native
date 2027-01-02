@@ -146,6 +146,13 @@ typedef struct HelixYoungLvbBuffer {
 
 #define HELIX_MUTATOR_SPECIAL_BUF_CAP 128U
 
+// Hot-line pending-buffer mask stored next to `state` / `inHost` so
+// `EnterUnmanaged`, `SafeYieldBackoff`, and `helix_enterUnmanagedForGcWork`
+// skip cold-tail `youngLvbBuf` / `oldLvbBuf` cache-line loads on >99.9% of
+// `@blocking` syscalls while keeping PreFlush 100% lossless.
+#define HELIX_MUTATOR_PENDING_YOUNG_LVB ((uint8_t)(1U << 0))
+#define HELIX_MUTATOR_PENDING_OLD_LVB ((uint8_t)(1U << 1))
+
 // Packed 64-bit mutator allocation-stall deadline & exemption word:
 // - Bit 63 (`HELIX_ALLOC_CTX_EXEMPT_BIT`): thread exempt from stall timeouts.
 // - Bits 0..62 (`HELIX_ALLOC_CTX_DEADLINE_MASK`): request monotonic deadline
@@ -174,6 +181,7 @@ typedef struct HelixMutatorThread {
     atomic_intptr_t stackTop;
     atomic_bool isWaiting;
     atomic_bool inHost;
+    uint8_t lvbPendingMask;
     RegistersBuffer registersBuffer;
     word_t **stackBottom;
     // Mutator-GC stack boundary captured when this mutator drives a GC cycle
@@ -580,6 +588,26 @@ static inline void HelixMutator_SetCurrent(MutatorThread *self) {
 
 extern MutatorThread *helixMutatorThreads;
 extern atomic_uint_least64_t helixExitedAllocatedBytes;
+extern atomic_bool HelixSynchronizer_stopThreads;
+
+// Thread-local GC buffer / copy-PLAB eligibility predicate:
+// Only a registered mutator currently executing in `Managed` state outside any
+// active STW pause (`!HelixSynchronizer_stopThreads`) has exclusive ownership
+// of its non-atomic thread-local buffers (`satb`, `youngLvbBuf`, `oldLvbBuf`,
+// `specialBuf`, `*CopyPlab*`). Registered threads in `Unmanaged` state (e.g.
+// FFI `pin_raw_ptr` / `pin_scoped`, or a mutator coordinator after
+// `helix_enterUnmanagedForGcWork`), foreign threads (`self == NULL`), and STW
+// coordinator contexts (`HelixSynchronizer_stopThreads == true`, e.g.
+// `HelixStableRef_EvacuateCSetRootsSTW`) MUST bypass thread-local buffers and
+// publish directly to global work queues / shared copy pools.
+static inline bool
+HelixMutatorThread_CanUseThreadLocalGcBuffers(const MutatorThread *self) {
+    return self != NULL &&
+           atomic_load_explicit(&self->state, memory_order_relaxed) ==
+               GC_MutatorThreadState_Managed &&
+           !atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                 memory_order_relaxed);
+}
 
 void HelixMutatorThreads_Init(void);
 void HelixMutator_MarkInternalGCThread(void);
@@ -668,6 +696,7 @@ NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
                                              GC_MutatorThreadState newState);
 NOINLINE void HelixMutatorThread_PreFlushSatbSlow(MutatorThread *self);
 NOINLINE void HelixMutatorThread_PreFlushYoungLvbSlow(MutatorThread *self);
+NOINLINE void HelixMutatorThread_PreFlushOldLvbSlow(MutatorThread *self);
 
 // Zero-overhead thread-local fast-gate for flushing buffered SATB entries
 // before transitioning a Managed mutator into Unmanaged runtime waits or bulk
@@ -675,24 +704,51 @@ NOINLINE void HelixMutatorThread_PreFlushYoungLvbSlow(MutatorThread *self);
 // STW-coordinator roots while preventing `unmgdPending` SATB handshake
 // fallbacks).
 static inline void HelixMutatorThread_PreFlushSatb(MutatorThread *self) {
-    if (UNLIKELY(self != NULL &&
-                 atomic_load_explicit(&self->state, memory_order_relaxed) ==
-                     GC_MutatorThreadState_Managed &&
+    if (UNLIKELY(HelixMutatorThread_CanUseThreadLocalGcBuffers(self) &&
                  self->satb.count > 0U)) {
         HelixMutatorThread_PreFlushSatbSlow(self);
     }
 }
 
-// Zero-overhead thread-local fast-gate for flushing buffered Young LVB To-Space
-// copies before entering Unmanaged waits so concurrent Young workers drain
-// reachable subgraphs outside STW rather than leaving them stranded until
-// Finish-Young STW.
+// Hot-line fast-gate (`lvbPendingMask` shares `self->state`'s cache line) for
+// flushing buffered Young LVB To-Space copies before entering Unmanaged waits
+// so concurrent Young workers drain reachable subgraphs outside STW without
+// touching cold-tail cache lines on empty `@blocking` syscalls.
 static inline void HelixMutatorThread_PreFlushYoungLvb(MutatorThread *self) {
-    if (UNLIKELY(self != NULL &&
-                 atomic_load_explicit(&self->state, memory_order_relaxed) ==
-                     GC_MutatorThreadState_Managed &&
-                 self->youngLvbBuf.count > 0U)) {
+    if (UNLIKELY(HelixMutatorThread_CanUseThreadLocalGcBuffers(self) &&
+                 (self->lvbPendingMask & HELIX_MUTATOR_PENDING_YOUNG_LVB) !=
+                     0U)) {
         HelixMutatorThread_PreFlushYoungLvbSlow(self);
+    }
+}
+
+// Hot-line fast-gate (`lvbPendingMask` shares `self->state`'s cache line) for
+// flushing buffered Old Phase 4 LVB copies before entering Unmanaged waits so
+// Phase 4.3b drains them concurrently outside Finish-Group-g STW.
+static inline void HelixMutatorThread_PreFlushOldLvb(MutatorThread *self) {
+    if (UNLIKELY(HelixMutatorThread_CanUseThreadLocalGcBuffers(self) &&
+                 (self->lvbPendingMask & HELIX_MUTATOR_PENDING_OLD_LVB) !=
+                     0U)) {
+        HelixMutatorThread_PreFlushOldLvbSlow(self);
+    }
+}
+
+static inline void
+HelixMutatorThread_PreFlushBeforeUnmanaged(MutatorThread *self) {
+    if (UNLIKELY(!HelixMutatorThread_CanUseThreadLocalGcBuffers(self))) {
+        return;
+    }
+    if (UNLIKELY(self->satb.count > 0U)) {
+        HelixMutatorThread_PreFlushSatbSlow(self);
+    }
+    uint8_t lvbMask = self->lvbPendingMask;
+    if (UNLIKELY(lvbMask != 0U)) {
+        if ((lvbMask & HELIX_MUTATOR_PENDING_YOUNG_LVB) != 0U) {
+            HelixMutatorThread_PreFlushYoungLvbSlow(self);
+        }
+        if ((lvbMask & HELIX_MUTATOR_PENDING_OLD_LVB) != 0U) {
+            HelixMutatorThread_PreFlushOldLvbSlow(self);
+        }
     }
 }
 NOINLINE MutatorThread *HelixMutatorThread_Current(void);
@@ -742,8 +798,7 @@ static inline void HelixMutator_SafeYieldBackoff(bool callerIsMutator) {
     if (self != NULL &&
         atomic_load_explicit(&self->state, memory_order_relaxed) ==
             GC_MutatorThreadState_Managed) {
-        HelixMutatorThread_PreFlushSatb(self);
-        HelixMutatorThread_PreFlushYoungLvb(self);
+        HelixMutatorThread_PreFlushBeforeUnmanaged(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
         switched = true;
     }

@@ -144,6 +144,31 @@ private[scalanative] object AllocationFastPath {
       case _ => false
     }
 
+  private def isLazyFieldGlobal(g: nir.Global): Boolean = g match {
+    case nir.Global.Member(_, sig) =>
+      sig.unmangled match {
+        case nir.Sig.Field(id, _) =>
+          id.startsWith("bitmap$") || id.startsWith("OFFSET$") || id.contains("$lzy")
+        case _ => false
+      }
+    case _ => false
+  }
+
+  private def isLazyRetryCallGlobal(g: nir.Global): Boolean = g match {
+    case nir.Global.Member(owner, sig) =>
+      val top = owner.id
+      val isLazyOwner =
+        top.startsWith("scala.runtime.LazyVals") ||
+          top.startsWith("scala.scalanative.runtime.LazyVals")
+      sig.unmangled match {
+        case nir.Sig.Extern(nm)                      => nm.startsWith("scalanative_lazyval_")
+        case nir.Sig.Method(nm, _, _) if isLazyOwner =>
+          nm != "get" && nm != "getFlag" && nm != "STATE" && nm != "LAZY_VAL_MASK"
+        case _ => false
+      }
+    case _ => false
+  }
+
   private def isLazyValsGlobal(g: nir.Global): Boolean = {
     val top = g.top.id
     top.startsWith("scala.runtime.LazyVals") ||
@@ -164,31 +189,18 @@ private[scalanative] object AllocationFastPath {
     case _                    => false
   }
 
-  private def isExplicitLazyValsOp(op: nir.Op, lazyLocals: collection.Set[nir.Local]): Boolean = op match {
-    case nir.Op.Module(n)                    => isLazyValsGlobal(n)
-    case nir.Op.Classalloc(n, _)             => isLazyValsGlobal(n)
-    case nir.Op.Is(nir.Type.Ref(n, _, _), _) => isLazyValsGlobal(n)
-    case nir.Op.As(nir.Type.Ref(n, _, _), _) => isLazyValsGlobal(n)
-    case nir.Op.Fieldload(_, _, n)           => isLazyValsGlobal(n)
-    case nir.Op.Fieldstore(_, _, n, _)       => isLazyValsGlobal(n)
-    case nir.Op.Field(_, n)                  => isLazyValsGlobal(n)
-    case nir.Op.Copy(v)                      => valRefsLazyVals(v, lazyLocals)
-    case nir.Op.Comp(_, _, l, r)             =>
-      valRefsLazyVals(l, lazyLocals) || valRefsLazyVals(r, lazyLocals)
-    case nir.Op.Store(_, _, v, _, _, _) =>
-      valRefsLazyVals(v, lazyLocals)
-    case nir.Op.CmpXchg(_, _, expected, desired, _, _, _) =>
-      valRefsLazyVals(expected, lazyLocals) || valRefsLazyVals(desired, lazyLocals)
-    case nir.Op.Call(_, fn, args) =>
-      valRefsLazyVals(fn, lazyLocals) || args.exists(valRefsLazyVals(_, lazyLocals))
-    case _ => false
-  }
-
-  private def isExplicitLazyValsBlock(b: Block, lazyLocals: collection.Set[nir.Local]): Boolean =
-    b.insts.exists {
-      case nir.Inst.Let(_, op, _) => isExplicitLazyValsOp(op, lazyLocals)
-      case _                      => false
-    }
+  private def isPureJumpTrampoline(b: Block): Boolean =
+    b.insts.lastOption.exists(_.isInstanceOf[nir.Inst.Jump]) &&
+      b.insts.forall {
+        case _: nir.Inst.Label | _: nir.Inst.Jump => true
+        case nir.Inst.Let(_, op, _)               =>
+          op match {
+            case _: nir.Op.Copy | _: nir.Op.Conv | _: nir.Op.Elem | _: nir.Op.Field | _: nir.Op.Module =>
+              true
+            case _ => false
+          }
+        case _ => false
+      }
 
   /** Extracts the memory pointer operand of an atomic/volatile state read/CAS (excluding post-HelixLowering ordinary
    *  `MemoryOrder.Unordered` loads/stores).
@@ -213,8 +225,8 @@ private[scalanative] object AllocationFastPath {
 
   /** Computes loop-member blocks that should stay hot inside a method. For Scala 3 `$lzyINIT*` / Scala 2 `$lzycompute`
    *  one-shot initializers, strips back-edges targeting compiler-synthesized `LazyVals` CAS/wait retry loop headers
-   *  while strictly preserving genuine nested user loops (including user `@volatile`, `Atomic*`, `CmpXchg`, and
-   *  `LockSupport` loops) across both pre-lowering and post-`HelixLowering` NIR.
+   *  while strictly preserving genuine nested user loops (including user `@volatile`, `Atomic*`, `CmpXchg`,
+   *  `LockSupport`, and loops reading other lazy vals) across both pre-lowering and post-`HelixLowering` NIR.
    */
   private[codegen] def computeHotLoopBlocks(
       defn: nir.Defn.Define,
@@ -223,18 +235,30 @@ private[scalanative] object AllocationFastPath {
     var curLoops = util.Cycles.members(graph.all.iterator)(_.outEdges.iterator.map(_.to))
     if (!isLazyInitSig(defn.name.sig) || curLoops.isEmpty) return curLoops
 
-    // Collect locals directly holding `LazyVals*` symbols/instances (handles
-    // hoisted `Op.Module(LazyVals$Evaluating$)` / `LazyVals$NullValue$` loads)
-    // and locals holding pointer derivations rooted at the receiver (`self` or
-    // owning module) so we distinguish the receiver's lazy-state slot from
-    // unrelated user `@volatile`/atomic loops or inlined foreign lazy reads.
+    // Collect locals holding `LazyVals*` symbols/instances (hoisted
+    // `Op.Module(LazyVals$Evaluating$)` / `LazyVals$NullValue$` loads) and
+    // receiver (`self` / `ownerTop`) pointer derivations to distinguish THIS
+    // initializer's lazy-state slot from ordinary user `@volatile` fields on
+    // `self` and from foreign inlined lazy reads (`other.otherLazy`).
     val lazyLocals = mutable.HashSet.empty[nir.Local]
     val ownerTop = defn.name.top
     val selfDerivedLocals = mutable.HashSet.empty[nir.Local]
     graph.entry.params.headOption.foreach(p => selfDerivedLocals += p.id)
 
-    // Pre-pass: gather hoisted `LazyVals` locals and `self`/owner-module slot
-    // pointer derivations in a small fixed point (typically 1-2 passes).
+    def isSelfDerivedVal(v: nir.Val): Boolean = v match {
+      case nir.Val.Local(id, _) => selfDerivedLocals.contains(id)
+      case nir.Val.Global(g, _) => g.top == ownerTop
+      case _                    => false
+    }
+
+    // Track locals loaded by atomic/volatile loads (localId -> ptrVal) so we
+    // can identify `objCAS` slots whose loaded value is compared against
+    // `LazyVals$Evaluating$` / `LazyVals$NullValue$` without tainting unrelated
+    // `@volatile` fields on `this`.
+    val syncLoadSrc = mutable.HashMap.empty[nir.Local, nir.Val]
+
+    // Pre-pass 1: gather hoisted `LazyVals` locals, `self`/owner-module
+    // derivations, and atomic-load provenance.
     var preChanged = true
     while (preChanged) {
       preChanged = false
@@ -250,6 +274,30 @@ private[scalanative] object AllocationFastPath {
                 if (lazyLocals.add(id)) preChanged = true
               case nir.Op.Conv(_, _, v) if valRefsLazyVals(v, lazyLocals) =>
                 if (lazyLocals.add(id)) preChanged = true
+              case nir.Op.Load(_, ptr, Some(ord), _, _) if ord != nir.MemoryOrder.Unordered =>
+                if (!syncLoadSrc.contains(id)) {
+                  syncLoadSrc.put(id, ptr)
+                  preChanged = true
+                }
+              case nir.Op.AtomicLoad(_, ptr, _) =>
+                if (!syncLoadSrc.contains(id)) {
+                  syncLoadSrc.put(id, ptr)
+                  preChanged = true
+                }
+              case nir.Op.Copy(nir.Val.Local(src, _)) =>
+                syncLoadSrc.get(src).foreach { p =>
+                  if (!syncLoadSrc.contains(id)) {
+                    syncLoadSrc.put(id, p)
+                    preChanged = true
+                  }
+                }
+              case nir.Op.Conv(_, _, nir.Val.Local(src, _)) =>
+                syncLoadSrc.get(src).foreach { p =>
+                  if (!syncLoadSrc.contains(id)) {
+                    syncLoadSrc.put(id, p)
+                    preChanged = true
+                  }
+                }
               case _ => ()
             }
             val isSelfDerived = op match {
@@ -274,6 +322,122 @@ private[scalanative] object AllocationFastPath {
         }
       }
     }
+
+    def lazyCallSlotArg(args: Seq[nir.Val]): Option[nir.Val] =
+      // Skip the `LazyVals$` module receiver (which is `Type.Ref` before
+      // `Lower` and `Type.Ptr` after `Lower`) so we extract the actual
+      // `bitmap` / `objPtr` / target-object slot argument in both pre- and
+      // post-lowering NIR.
+      args
+        .dropWhile(v => valRefsLazyVals(v, lazyLocals))
+        .find(v => v.ty == nir.Type.Ptr || v.ty.isInstanceOf[nir.Type.RefKind])
+
+    // Pre-pass 2: identify ONLY actual lazy-state slot pointers belonging to
+    // `this`/`ownerTop` (bitmap fields, `objCAS` slots compared/CAS'd with
+    // `LazyVals$Evaluating$`/`NullValue$`, or the `Type.Ptr` slot argument
+    // passed to `LazyVals.*`). Ordinary `@volatile` fields on `this` are
+    // strictly excluded.
+    val ownLazySlotPtrLocals = mutable.HashSet.empty[nir.Local]
+    val ownLazySlotPtrGlobals = mutable.HashSet.empty[nir.Global]
+    def recordOwnLazySlotPtr(v: nir.Val): Boolean = v match {
+      case nir.Val.Local(id, _) if selfDerivedLocals.contains(id) =>
+        ownLazySlotPtrLocals.add(id)
+      case nir.Val.Global(g, _) if g.top == ownerTop || isLazyValsGlobal(g) =>
+        ownLazySlotPtrGlobals.add(g)
+      case _ => false
+    }
+    var slotChanged = true
+    while (slotChanged) {
+      slotChanged = false
+      graph.all.foreach { b =>
+        b.insts.foreach {
+          case nir.Inst.Let(id, op, _) =>
+            op match {
+              case nir.Op.Field(base, fg) if isSelfDerivedVal(base) && isLazyFieldGlobal(fg) =>
+                if (ownLazySlotPtrLocals.add(id)) slotChanged = true
+              case nir.Op.Call(_, fn, args) if valRefsLazyVals(fn, lazyLocals) =>
+                // Extract ONLY the first non-receiver pointer slot argument
+                // (never arbitrary value args or unrelated `self` fields).
+                lazyCallSlotArg(args).foreach { ptrArg =>
+                  if (recordOwnLazySlotPtr(ptrArg)) slotChanged = true
+                }
+              case nir.Op.CmpXchg(_, ptr, exp, des, _, _, _)
+                  if valRefsLazyVals(exp, lazyLocals) || valRefsLazyVals(des, lazyLocals) =>
+                if (recordOwnLazySlotPtr(ptr)) slotChanged = true
+              case nir.Op.Store(_, ptr, v, _, _, _) if valRefsLazyVals(v, lazyLocals) =>
+                if (recordOwnLazySlotPtr(ptr)) slotChanged = true
+              case nir.Op.Comp(_, _, l, r) =>
+                if (valRefsLazyVals(r, lazyLocals)) {
+                  l match {
+                    case nir.Val.Local(lid, _) =>
+                      syncLoadSrc.get(lid).foreach { ptr =>
+                        if (recordOwnLazySlotPtr(ptr)) slotChanged = true
+                      }
+                    case _ => ()
+                  }
+                }
+                if (valRefsLazyVals(l, lazyLocals)) {
+                  r match {
+                    case nir.Val.Local(rid, _) =>
+                      syncLoadSrc.get(rid).foreach { ptr =>
+                        if (recordOwnLazySlotPtr(ptr)) slotChanged = true
+                      }
+                    case _ => ()
+                  }
+                }
+              case nir.Op.Copy(nir.Val.Local(src, _)) if ownLazySlotPtrLocals.contains(src) =>
+                if (ownLazySlotPtrLocals.add(id)) slotChanged = true
+              case nir.Op.Conv(_, _, nir.Val.Local(src, _)) if ownLazySlotPtrLocals.contains(src) =>
+                if (ownLazySlotPtrLocals.add(id)) slotChanged = true
+              case _ => ()
+            }
+          case _ => ()
+        }
+      }
+    }
+
+    def isOwnLazySlotPtr(v: nir.Val): Boolean = v match {
+      case nir.Val.Local(id, _) => ownLazySlotPtrLocals.contains(id)
+      case nir.Val.Global(g, _) => ownLazySlotPtrGlobals.contains(g) || isLazyValsGlobal(g)
+      case _                    => false
+    }
+
+    // Explicit `LazyVals` retry/wait witness bound to THIS initializer's own
+    // lazy slot (excludes foreign `other.otherLazy` calls and read-only
+    // `LazyVals.get` lookups).
+    def isOwnLazyRetryWitnessOp(op: nir.Op): Boolean = op match {
+      case nir.Op.Call(_, fn @ nir.Val.Global(g, _), args) if isLazyRetryCallGlobal(g) =>
+        lazyCallSlotArg(args).forall(isOwnLazySlotPtr)
+      case nir.Op.CmpXchg(_, ptr, exp, des, _, _, _)
+          if isOwnLazySlotPtr(ptr) &&
+            (valRefsLazyVals(exp, lazyLocals) || valRefsLazyVals(des, lazyLocals)) =>
+        true
+      case nir.Op.Comp(_, _, l, r) =>
+        (valRefsLazyVals(r, lazyLocals) && (l match {
+          case nir.Val.Local(lid, _) => syncLoadSrc.get(lid).exists(isOwnLazySlotPtr)
+          case _                     => false
+        })) ||
+          (valRefsLazyVals(l, lazyLocals) && (r match {
+            case nir.Val.Local(rid, _) => syncLoadSrc.get(rid).exists(isOwnLazySlotPtr)
+            case _                     => false
+          }))
+      case nir.Op.Store(_, ptr, v, _, _, _) if isOwnLazySlotPtr(ptr) && valRefsLazyVals(v, lazyLocals) =>
+        true
+      case _ => false
+    }
+
+    def isOwnLazyHeaderBlock(b: Block): Boolean =
+      b.insts.exists {
+        case nir.Inst.Let(_, op, _) =>
+          isOwnLazyRetryWitnessOp(op) ||
+            syncPtrOperand(op).exists(isOwnLazySlotPtr) ||
+            (op match {
+              case nir.Op.Call(_, fn, args) if valRefsLazyVals(fn, lazyLocals) =>
+                lazyCallSlotArg(args).forall(isOwnLazySlotPtr)
+              case _ => false
+            })
+        case _ => false
+      }
 
     val strippedHeaders = mutable.HashSet.empty[Block]
     var changed = true
@@ -345,53 +509,34 @@ private[scalanative] object AllocationFastPath {
         if (strippedHeaders.contains(h)) false
         else {
           val scc = sccOf(h)
-          val sccHasLazyWitness = scc.exists(isExplicitLazyValsBlock(_, lazyLocals))
-          if (!sccHasLazyWitness) {
+          val sccHasOwnLazyWitness = scc.exists(b =>
+            b.insts.exists {
+              case nir.Inst.Let(_, op, _) => isOwnLazyRetryWitnessOp(op)
+              case _                      => false
+            }
+          )
+          if (!sccHasOwnLazyWitness) {
             false
           } else {
-            // Collect pointer locals explicitly passed to a `LazyVals` /
-            // `scalanative_lazyval_*` call inside this SCC (covers static
-            // bitmap/slot pointers alongside `self`-derived slots).
-            val lazySlotPtrs = mutable.HashSet.empty[nir.Local]
-            scc.foreach { b =>
-              b.insts.foreach {
-                case nir.Inst.Let(_, nir.Op.Call(_, fn, args), _) if valRefsLazyVals(fn, lazyLocals) =>
-                  args.foreach {
-                    case nir.Val.Local(id, _) => lazySlotPtrs += id
-                    case _                    => ()
-                  }
-                case _ => ()
+            // Follow at most 2 pure unconditional `Jump`-only trampoline blocks
+            // from `h` (NEVER stepping past a conditional `If`/`Switch` into a
+            // user loop body) and require the header's own dispatch block to
+            // execute a `LazyVals` op or atomic sync on `ownLazySlotPtrs`.
+            var disp = h
+            var hops = 0
+            while (hops < 2 && !isOwnLazyHeaderBlock(disp) && isPureJumpTrampoline(disp)) {
+              val nextOpt = disp.outEdges.collectFirst {
+                case e if !e.next.isInstanceOf[nir.Next.Unwind] && scc.contains(e.to) => e.to
+              }
+              nextOpt match {
+                case Some(nxt) if nxt != disp =>
+                  disp = nxt
+                  hops += 1
+                case _ =>
+                  hops = 2
               }
             }
-            def isLazySlotPtr(v: nir.Val): Boolean = v match {
-              case nir.Val.Local(id, _) => selfDerivedLocals.contains(id) || lazySlotPtrs.contains(id)
-              case nir.Val.Global(g, _) => g.top == ownerTop || isLazyValsGlobal(g)
-              case _                    => false
-            }
-            def isLazyHeaderOrDispatchBlock(b: Block): Boolean =
-              isExplicitLazyValsBlock(b, lazyLocals) ||
-                b.insts.exists {
-                  case nir.Inst.Let(_, op, _) =>
-                    syncPtrOperand(op).exists(isLazySlotPtr)
-                  case _ => false
-                }
-
-            // Require `h` itself (or an immediate 1-2 hop in-SCC dispatch block)
-            // to either execute an explicit `LazyVals` op or sync on the
-            // receiver's lazy-state slot — preventing an unrelated user loop
-            // `while (i < n)` that merely inlined a foreign lazy read in its
-            // body from being stripped.
-            isLazyHeaderOrDispatchBlock(h) ||
-              h.outEdges.exists { e =>
-                !e.next.isInstanceOf[nir.Next.Unwind] && scc.contains(e.to) && (
-                  isLazyHeaderOrDispatchBlock(e.to) ||
-                  e.to.outEdges.exists(e2 =>
-                    !e2.next.isInstanceOf[nir.Next.Unwind] &&
-                      scc.contains(e2.to) &&
-                      isLazyHeaderOrDispatchBlock(e2.to)
-                  )
-                )
-              }
+            isOwnLazyHeaderBlock(disp)
           }
         }
       }

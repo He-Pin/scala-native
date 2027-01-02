@@ -103,7 +103,7 @@ NOINLINE void scalanative_GC_shutdown(void) {
     if (self != NULL &&
         atomic_load_explicit(&self->state, memory_order_acquire) !=
             GC_MutatorThreadState_Unmanaged) {
-        HelixMutatorThread_PreFlushSatb(self);
+        HelixMutatorThread_PreFlushBeforeUnmanaged(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
     HelixHeap_Shutdown(&helixHeap);
@@ -1169,7 +1169,7 @@ HANDLE scalanative_GC_CreateThread(LPSECURITY_ATTRIBUTES threadAttributes,
     if (argsStableRef != NULL)
         rawArg = NULL;
     if (wasManaged) {
-        HelixMutatorThread_PreFlushSatb(self);
+        HelixMutatorThread_PreFlushBeforeUnmanaged(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
     HelixWrappedThreadArgs *proxyArgs =
@@ -1293,7 +1293,7 @@ int scalanative_GC_pthread_create(pthread_t *thread, pthread_attr_t *attr,
     if (argsStableRef != NULL)
         rawArg = NULL;
     if (wasManaged) {
-        HelixMutatorThread_PreFlushSatb(self);
+        HelixMutatorThread_PreFlushBeforeUnmanaged(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
     HelixWrappedThreadArgs *proxyArgs =

@@ -784,7 +784,7 @@ static void helixWmHeal(HelixHeap *heap, HelixMutatorThread *thread,
     }
     if (movesYoung) {
         // Lets the workers trace the copies now instead of in the next pause.
-        HelixBarrier_FlushMutatorYoungLvb(heap, HelixMutatorThread_Current());
+        HelixMutatorThread_PreFlushYoungLvb(HelixMutatorThread_Current());
     }
     if (isLast) {
         if (movesYoung && thread->wmOldSince != 0) {
@@ -980,6 +980,7 @@ static void helixWmDisarm(HelixMutatorThread *self) {
     }
     HelixWm_Unlock(self, &guard);
     if (switched) {
+        HelixMutatorThread_PreFlushBeforeUnmanaged(self);
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
 }
