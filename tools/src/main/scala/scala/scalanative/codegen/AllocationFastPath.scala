@@ -140,16 +140,6 @@ private[scalanative] object AllocationFastPath {
       case _ => false
     }
 
-  private def isLazyFieldGlobal(g: nir.Global): Boolean = g match {
-    case nir.Global.Member(_, sig) =>
-      sig.unmangled match {
-        case nir.Sig.Field(id, _) =>
-          id.startsWith("bitmap$") || id.startsWith("OFFSET$") || id.contains("$lzy")
-        case _ => false
-      }
-    case _ => false
-  }
-
   private def isLazyRetryCallGlobal(g: nir.Global): Boolean = g match {
     case nir.Global.Member(owner, sig) =>
       val top = owner.id
@@ -247,14 +237,145 @@ private[scalanative] object AllocationFastPath {
       case _                    => false
     }
 
+    def isHelixAtomicRefCall(g: nir.Global): Boolean = g match {
+      case nir.Global.Member(_, sig) =>
+        sig.unmangled match {
+          case nir.Sig.Extern(nm) =>
+            nm == "scalanative_GC_helix_atomic_cas_ref" ||
+              nm == "scalanative_GC_helix_atomic_cas_intptr" ||
+              nm == "scalanative_GC_helix_atomic_store_ref" ||
+              nm == "scalanative_GC_helix_atomic_exchange_ref" ||
+              nm.startsWith("scalanative_atomic_compare_exchange_")
+          case _ => false
+        }
+      case _ => false
+    }
+
+    def isHelixAtomicLoadCall(g: nir.Global): Boolean = g match {
+      case nir.Global.Member(_, sig) =>
+        sig.unmangled match {
+          case nir.Sig.Extern(nm) =>
+            nm == "scalanative_GC_helix_atomic_load_ref" ||
+              nm.startsWith("scalanative_atomic_load_")
+          case _ => false
+        }
+      case _ => false
+    }
+
+    def isHelixBarrierOrEncodeCall(g: nir.Global): Boolean = g match {
+      case nir.Global.Member(_, sig) =>
+        sig.unmangled match {
+          case nir.Sig.Extern(nm) =>
+            nm.startsWith("scalanative_GC_helix_load_barrier") ||
+              nm == "scalanative_GC_helix_pin_ref_reg" ||
+              nm == "scalanative_GC_helix_pin_ref_reg_nonnull"
+          case _ => false
+        }
+      case _ => false
+    }
+
+    // Track canonical `self` / `ownerTop` base aliases and per-slot field keys
+    // so separate `Op.Elem(structTy, self, [0, k])` / `Op.Field(self, fg)`
+    // instructions emitted for the SAME lazy-state slot (e.g. header load `%7`
+    // vs body CAS `%59`) share provenance while other `@volatile` or foreign
+    // fields at different offsets/bases remain strictly distinct.
+    // Derive this initializer's exact Scala 3 backing field name (`foo$lzy<N>`
+    // for `foo$lzyINIT<N>`) so a sibling lazy val (`bar$lzy<M>`) on the same
+    // `this` receiver — even if its `objCAS` was inlined into a user loop — is
+    // strictly excluded from THIS initializer's own lazy-slot set.
+    val ownLazyFieldNameOpt: Option[String] = defn.name.sig.unmangled match {
+      case nir.Sig.Method(id, _, _) =>
+        val marker = "$lzyINIT"
+        val idx = id.indexOf(marker)
+        if (idx >= 0) {
+          val suffix = id.substring(idx + marker.length)
+          if (suffix.nonEmpty && suffix.forall(_.isDigit))
+            Some(id.substring(0, idx) + "$lzy" + suffix)
+          else None
+        } else None
+      case _ => None
+    }
+    def isOwnLazyFieldGlobal(g: nir.Global): Boolean = g match {
+      case nir.Global.Member(_, sig) =>
+        sig.unmangled match {
+          case nir.Sig.Field(id, _) =>
+            id.startsWith("bitmap$") || id.startsWith("OFFSET$") ||
+              ownLazyFieldNameOpt.contains(id) ||
+              (ownLazyFieldNameOpt.isEmpty && id.contains("$lzy"))
+          case _ => false
+        }
+      case _ => false
+    }
+    def isForeignSiblingLazyField(g: nir.Global): Boolean = g match {
+      case nir.Global.Member(_, sig) =>
+        sig.unmangled match {
+          case nir.Sig.Field(id, _) =>
+            ownLazyFieldNameOpt.exists(own => id.contains("$lzy") && id != own)
+          case _ => false
+        }
+      case _ => false
+    }
+    val foreignSiblingSlotLocals = mutable.HashSet.empty[nir.Local]
+
+    val canonicalSelfBase = mutable.HashMap.empty[nir.Local, Either[nir.Local, nir.Global]]
+    val isModuleOwner = ownerTop.id.endsWith("$")
+    graph.entry.params.headOption.foreach { p =>
+      canonicalSelfBase.put(p.id, if (isModuleOwner) Right(ownerTop) else Left(p.id))
+    }
+    def canonicalBaseOf(v: nir.Val): Option[Either[nir.Local, nir.Global]] = v match {
+      case nir.Val.Local(id, _)                      => canonicalSelfBase.get(id)
+      case nir.Val.Global(g, _) if g.top == ownerTop => Some(Right(ownerTop))
+      case _                                         => None
+    }
+    val selfSlotKeyOf = mutable.HashMap.empty[nir.Local, Any]
+
+    // Track `Stackalloc` locals so lowered `scalanative_GC_helix_atomic_cas_ref`
+    // calls (whose `expected` operand is stored into a stack slot `expectedPtr`)
+    // retain `LazyVals` provenance without tainting heap pointers.
+    val stackAllocLocals = mutable.HashSet.empty[nir.Local]
+    graph.all.foreach { b =>
+      b.insts.foreach {
+        case nir.Inst.Let(id, _: nir.Op.Stackalloc, _) => stackAllocLocals += id
+        case _                                         => ()
+      }
+    }
+
     // Track locals loaded by atomic/volatile loads (localId -> ptrVal) so we
     // can identify `objCAS` slots whose loaded value is compared against
     // `LazyVals$Evaluating$` / `LazyVals$NullValue$` without tainting unrelated
     // `@volatile` fields on `this`.
     val syncLoadSrc = mutable.HashMap.empty[nir.Local, nir.Val]
+    def recordSyncLoadSrc(id: nir.Local, ptr: nir.Val): Boolean =
+      if (!syncLoadSrc.contains(id)) {
+        syncLoadSrc.put(id, ptr)
+        true
+      } else false
+    // Track locals loaded by pre-`Lower` `Op.Fieldload(_, self, fg)` so Scala 3
+    // `objCAS` `@volatile` lazy-field reads in `AllocationFastPath.ColdBlocks`
+    // (before `Lower` turns `Op.Fieldload` into `Op.Elem` + `Op.Load`) bind to
+    // the exact `(canonicalBase, fg)` slot key without tainting other fields.
+    val syncFieldLoadKey =
+      mutable.HashMap.empty[nir.Local, (Either[nir.Local, nir.Global], nir.Global)]
+    def recordSyncFieldLoadKey(
+        id: nir.Local,
+        key: (Either[nir.Local, nir.Global], nir.Global)
+    ): Boolean =
+      if (!syncFieldLoadKey.contains(id)) {
+        syncFieldLoadKey.put(id, key)
+        true
+      } else false
 
-    // Pre-pass 1: gather hoisted `LazyVals` locals, `self`/owner-module
-    // derivations, and atomic-load provenance.
+    // Map block label ID -> block params so compressed-ref null-check decode
+    // merges (`if raw == 0 then merge(null) else merge(decode(raw))`) preserve
+    // `syncLoadSrc` and `lazyLocals` provenance across block parameters.
+    val blockParamsById = mutable.HashMap.empty[nir.Local, Seq[nir.Val.Local]]
+    graph.all.foreach { b =>
+      blockParamsById.put(b.id, b.params)
+    }
+
+    // Pre-pass 1: gather hoisted `LazyVals` locals (including compressed-ref
+    // encoded forms), `self`/owner-module derivations, and atomic-load
+    // provenance (including post-lowering compressed-ref decode & barrier calls).
     var preChanged = true
     while (preChanged) {
       preChanged = false
@@ -270,42 +391,145 @@ private[scalanative] object AllocationFastPath {
                 if (lazyLocals.add(id)) preChanged = true
               case nir.Op.Conv(_, _, v) if valRefsLazyVals(v, lazyLocals) =>
                 if (lazyLocals.add(id)) preChanged = true
+              case nir.Op.Bin(bin, _, l, r)
+                  if (bin == nir.Bin.Isub || bin == nir.Bin.Iadd ||
+                    bin == nir.Bin.Shl || bin == nir.Bin.Lshr) &&
+                    (valRefsLazyVals(l, lazyLocals) || valRefsLazyVals(r, lazyLocals)) =>
+                if (lazyLocals.add(id)) preChanged = true
+              case nir.Op.Call(_, nir.Val.Global(g, _), args)
+                  if isHelixBarrierOrEncodeCall(g) &&
+                    args.headOption.exists(valRefsLazyVals(_, lazyLocals)) =>
+                if (lazyLocals.add(id)) preChanged = true
+              case nir.Op.Store(_, nir.Val.Local(sp, _), v, _, _, _)
+                  if stackAllocLocals.contains(sp) && valRefsLazyVals(v, lazyLocals) =>
+                if (lazyLocals.add(sp)) preChanged = true
+              case _ => ()
+            }
+            op match {
               case nir.Op.Load(_, ptr, Some(ord), _, _) if ord != nir.MemoryOrder.Unordered =>
-                if (!syncLoadSrc.contains(id)) {
-                  syncLoadSrc.put(id, ptr)
-                  preChanged = true
-                }
+                if (recordSyncLoadSrc(id, ptr)) preChanged = true
               case nir.Op.AtomicLoad(_, ptr, _) =>
-                if (!syncLoadSrc.contains(id)) {
-                  syncLoadSrc.put(id, ptr)
-                  preChanged = true
+                if (recordSyncLoadSrc(id, ptr)) preChanged = true
+              case nir.Op.Fieldload(_, base, fg) if !isForeignSiblingLazyField(fg) =>
+                canonicalBaseOf(base).foreach { cb =>
+                  if (recordSyncFieldLoadKey(id, (cb, fg))) preChanged = true
                 }
+              case nir.Op.Call(_, nir.Val.Global(g, _), args) if isHelixAtomicLoadCall(g) && args.nonEmpty =>
+                if (recordSyncLoadSrc(id, args.head)) preChanged = true
               case nir.Op.Copy(nir.Val.Local(src, _)) =>
                 syncLoadSrc.get(src).foreach { p =>
-                  if (!syncLoadSrc.contains(id)) {
-                    syncLoadSrc.put(id, p)
-                    preChanged = true
-                  }
+                  if (recordSyncLoadSrc(id, p)) preChanged = true
+                }
+                syncFieldLoadKey.get(src).foreach { k =>
+                  if (recordSyncFieldLoadKey(id, k)) preChanged = true
                 }
               case nir.Op.Conv(_, _, nir.Val.Local(src, _)) =>
                 syncLoadSrc.get(src).foreach { p =>
-                  if (!syncLoadSrc.contains(id)) {
-                    syncLoadSrc.put(id, p)
+                  if (recordSyncLoadSrc(id, p)) preChanged = true
+                }
+                syncFieldLoadKey.get(src).foreach { k =>
+                  if (recordSyncFieldLoadKey(id, k)) preChanged = true
+                }
+              case nir.Op.Bin(bin, _, l, r)
+                  if bin == nir.Bin.Shl || bin == nir.Bin.Iadd || bin == nir.Bin.Lshr ||
+                    bin == nir.Bin.Xor || bin == nir.Bin.And =>
+                val srcOpt = l match {
+                  case nir.Val.Local(lid, _) if syncLoadSrc.contains(lid) => syncLoadSrc.get(lid)
+                  case _                                                  =>
+                    r match {
+                      case nir.Val.Local(rid, _) => syncLoadSrc.get(rid)
+                      case _                     => None
+                    }
+                }
+                srcOpt.foreach { p =>
+                  if (recordSyncLoadSrc(id, p)) preChanged = true
+                }
+              case nir.Op.Call(_, nir.Val.Global(g, _), args) if isHelixBarrierOrEncodeCall(g) =>
+                args.headOption.foreach {
+                  case nir.Val.Local(src, _) =>
+                    syncLoadSrc.get(src).foreach { p =>
+                      if (recordSyncLoadSrc(id, p)) preChanged = true
+                    }
+                    syncFieldLoadKey.get(src).foreach { k =>
+                      if (recordSyncFieldLoadKey(id, k)) preChanged = true
+                    }
+                  case _ => ()
+                }
+              case _ => ()
+            }
+            op match {
+              case nir.Op.Module(n) if n == ownerTop =>
+                if (!canonicalSelfBase.contains(id)) {
+                  canonicalSelfBase.put(id, Right(ownerTop))
+                  preChanged = true
+                }
+              case nir.Op.Copy(v) =>
+                canonicalBaseOf(v).foreach { cb =>
+                  if (!canonicalSelfBase.contains(id)) {
+                    canonicalSelfBase.put(id, cb)
                     preChanged = true
+                  }
+                }
+                v match {
+                  case nir.Val.Local(src, _) =>
+                    selfSlotKeyOf.get(src).foreach { k =>
+                      if (!selfSlotKeyOf.contains(id)) {
+                        selfSlotKeyOf.put(id, k)
+                        preChanged = true
+                      }
+                    }
+                  case _ => ()
+                }
+              case nir.Op.Conv(_, _, v) =>
+                canonicalBaseOf(v).foreach { cb =>
+                  if (!canonicalSelfBase.contains(id)) {
+                    canonicalSelfBase.put(id, cb)
+                    preChanged = true
+                  }
+                }
+                v match {
+                  case nir.Val.Local(src, _) =>
+                    selfSlotKeyOf.get(src).foreach { k =>
+                      if (!selfSlotKeyOf.contains(id)) {
+                        selfSlotKeyOf.put(id, k)
+                        preChanged = true
+                      }
+                    }
+                  case _ => ()
+                }
+              case nir.Op.Elem(ty, base, indexes) if indexes.forall(_.isCanonical) =>
+                canonicalBaseOf(base).foreach { cb =>
+                  if (!selfSlotKeyOf.contains(id)) {
+                    selfSlotKeyOf.put(id, (cb, ty, indexes))
+                    preChanged = true
+                  }
+                }
+              case nir.Op.Field(base, fg) =>
+                if (isForeignSiblingLazyField(fg)) {
+                  if (foreignSiblingSlotLocals.add(id)) preChanged = true
+                } else {
+                  canonicalBaseOf(base).foreach { cb =>
+                    if (!selfSlotKeyOf.contains(id)) {
+                      selfSlotKeyOf.put(id, (cb, fg))
+                      preChanged = true
+                    }
                   }
                 }
               case _ => ()
             }
+            op match {
+              case nir.Op.Copy(nir.Val.Local(src, _)) if foreignSiblingSlotLocals.contains(src) =>
+                if (foreignSiblingSlotLocals.add(id)) preChanged = true
+              case nir.Op.Conv(_, _, nir.Val.Local(src, _)) if foreignSiblingSlotLocals.contains(src) =>
+                if (foreignSiblingSlotLocals.add(id)) preChanged = true
+              case _ => ()
+            }
             val isSelfDerived = op match {
-              case nir.Op.Module(n) if n == ownerTop                                             => true
-              case nir.Op.Elem(_, nir.Val.Local(base, _), _) if selfDerivedLocals.contains(base) =>
-                true
-              case nir.Op.Field(nir.Val.Local(base, _), _) if selfDerivedLocals.contains(base) =>
-                true
-              case nir.Op.Conv(_, _, nir.Val.Local(base, _)) if selfDerivedLocals.contains(base) =>
-                true
-              case nir.Op.Copy(nir.Val.Local(base, _)) if selfDerivedLocals.contains(base) =>
-                true
+              case nir.Op.Module(n) if n == ownerTop                 => true
+              case nir.Op.Elem(_, base, _) if isSelfDerivedVal(base) => true
+              case nir.Op.Field(base, _) if isSelfDerivedVal(base)   => true
+              case nir.Op.Conv(_, _, v) if isSelfDerivedVal(v)       => true
+              case nir.Op.Copy(v) if isSelfDerivedVal(v)             => true
               case nir.Op.Call(_, nir.Val.Global(g, _), args) if args.headOption.exists {
                     case nir.Val.Local(base, _) => selfDerivedLocals.contains(base)
                     case _                      => false
@@ -315,6 +539,36 @@ private[scalanative] object AllocationFastPath {
             }
             if (isSelfDerived && selfDerivedLocals.add(id)) preChanged = true
           case _ => ()
+        }
+        // Propagate `syncLoadSrc` and `lazyLocals` across outgoing label args
+        // (e.g. compressed-ref null-check decode diamond merging `null` and
+        // `decode(raw)` into a single block parameter before comparing with
+        // `LazyVals$Evaluating$`).
+        b.outEdges.foreach { e =>
+          e.next match {
+            case nir.Next.Label(tgtId, args) if args.nonEmpty =>
+              blockParamsById.get(tgtId).foreach { params =>
+                val n = math.min(params.size, args.size)
+                var idx = 0
+                while (idx < n) {
+                  val pId = params(idx).id
+                  args(idx) match {
+                    case v if valRefsLazyVals(v, lazyLocals) =>
+                      if (lazyLocals.add(pId)) preChanged = true
+                    case nir.Val.Local(srcId, _) =>
+                      syncLoadSrc.get(srcId).foreach { ptr =>
+                        if (recordSyncLoadSrc(pId, ptr)) preChanged = true
+                      }
+                      syncFieldLoadKey.get(srcId).foreach { key =>
+                        if (recordSyncFieldLoadKey(pId, key)) preChanged = true
+                      }
+                    case _ => ()
+                  }
+                  idx += 1
+                }
+              }
+            case _ => ()
+          }
         }
       }
     }
@@ -335,10 +589,13 @@ private[scalanative] object AllocationFastPath {
     // strictly excluded.
     val ownLazySlotPtrLocals = mutable.HashSet.empty[nir.Local]
     val ownLazySlotPtrGlobals = mutable.HashSet.empty[nir.Global]
+    val ownLazySlotKeys = mutable.HashSet.empty[Any]
     def recordOwnLazySlotPtr(v: nir.Val): Boolean = v match {
-      case nir.Val.Local(id, _) if selfDerivedLocals.contains(id) =>
-        ownLazySlotPtrLocals.add(id)
-      case nir.Val.Global(g, _) if g.top == ownerTop || isLazyValsGlobal(g) =>
+      case nir.Val.Local(id, _) if selfDerivedLocals.contains(id) && !foreignSiblingSlotLocals.contains(id) =>
+        val addedLocal = ownLazySlotPtrLocals.add(id)
+        val addedKey = selfSlotKeyOf.get(id).exists(ownLazySlotKeys.add)
+        addedLocal || addedKey
+      case nir.Val.Global(g, _) if (g.top == ownerTop || isLazyValsGlobal(g)) && !isForeignSiblingLazyField(g) =>
         ownLazySlotPtrGlobals.add(g)
       case _ => false
     }
@@ -349,25 +606,39 @@ private[scalanative] object AllocationFastPath {
         b.insts.foreach {
           case nir.Inst.Let(id, op, _) =>
             op match {
-              case nir.Op.Field(base, fg) if isSelfDerivedVal(base) && isLazyFieldGlobal(fg) =>
-                if (ownLazySlotPtrLocals.add(id)) slotChanged = true
+              case nir.Op.Field(base, fg) if isSelfDerivedVal(base) && isOwnLazyFieldGlobal(fg) =>
+                val addedLocal = ownLazySlotPtrLocals.add(id)
+                val addedKey = selfSlotKeyOf.get(id).exists(ownLazySlotKeys.add)
+                if (addedLocal || addedKey) slotChanged = true
               case nir.Op.Call(_, fn, args) if valRefsLazyVals(fn, lazyLocals) =>
                 // Extract ONLY the first non-receiver pointer slot argument
                 // (never arbitrary value args or unrelated `self` fields).
                 lazyCallSlotArg(args).foreach { ptrArg =>
                   if (recordOwnLazySlotPtr(ptrArg)) slotChanged = true
                 }
+              case nir.Op.Call(_, nir.Val.Global(g, _), args)
+                  if isHelixAtomicRefCall(g) && args.size >= 2 &&
+                    args.tail.exists(valRefsLazyVals(_, lazyLocals)) =>
+                if (recordOwnLazySlotPtr(args.head)) slotChanged = true
               case nir.Op.CmpXchg(_, ptr, exp, des, _, _, _)
                   if valRefsLazyVals(exp, lazyLocals) || valRefsLazyVals(des, lazyLocals) =>
                 if (recordOwnLazySlotPtr(ptr)) slotChanged = true
               case nir.Op.Store(_, ptr, v, _, _, _) if valRefsLazyVals(v, lazyLocals) =>
                 if (recordOwnLazySlotPtr(ptr)) slotChanged = true
+              case nir.Op.Fieldstore(_, base, fg, v)
+                  if valRefsLazyVals(v, lazyLocals) && !isForeignSiblingLazyField(fg) =>
+                canonicalBaseOf(base).foreach { cb =>
+                  if (ownLazySlotKeys.add((cb, fg))) slotChanged = true
+                }
               case nir.Op.Comp(_, _, l, r) =>
                 if (valRefsLazyVals(r, lazyLocals)) {
                   l match {
                     case nir.Val.Local(lid, _) =>
                       syncLoadSrc.get(lid).foreach { ptr =>
                         if (recordOwnLazySlotPtr(ptr)) slotChanged = true
+                      }
+                      syncFieldLoadKey.get(lid).foreach { key =>
+                        if (ownLazySlotKeys.add(key)) slotChanged = true
                       }
                     case _ => ()
                   }
@@ -377,6 +648,9 @@ private[scalanative] object AllocationFastPath {
                     case nir.Val.Local(rid, _) =>
                       syncLoadSrc.get(rid).foreach { ptr =>
                         if (recordOwnLazySlotPtr(ptr)) slotChanged = true
+                      }
+                      syncFieldLoadKey.get(rid).foreach { key =>
+                        if (ownLazySlotKeys.add(key)) slotChanged = true
                       }
                     case _ => ()
                   }
@@ -393,31 +667,83 @@ private[scalanative] object AllocationFastPath {
     }
 
     def isOwnLazySlotPtr(v: nir.Val): Boolean = v match {
-      case nir.Val.Local(id, _) => ownLazySlotPtrLocals.contains(id)
-      case nir.Val.Global(g, _) => ownLazySlotPtrGlobals.contains(g) || isLazyValsGlobal(g)
-      case _                    => false
+      case nir.Val.Local(id, _) if !foreignSiblingSlotLocals.contains(id) =>
+        ownLazySlotPtrLocals.contains(id) ||
+          selfSlotKeyOf.get(id).exists(ownLazySlotKeys.contains)
+      case nir.Val.Global(g, _) if !isForeignSiblingLazyField(g) =>
+        ownLazySlotPtrGlobals.contains(g) || isLazyValsGlobal(g)
+      case _ => false
+    }
+
+    // Once the outermost retry loop header is stripped on a concrete slot key
+    // `k0` (e.g. post-`Lower` `(self, structTy, [0, 3])`), lock subsequent
+    // nested-loop checks to `k0` so an inlined sibling `lazy val` at a
+    // different offset `[0, 4]` inside a user loop is never misclassified as
+    // THIS initializer's own retry loop even after `Lower` erases field names.
+    var lockedOwnSlotKey: Option[Any] = None
+
+    def matchesLockedSlotPtr(v: nir.Val): Boolean = lockedOwnSlotKey match {
+      case None     => isOwnLazySlotPtr(v)
+      case Some(k0) =>
+        isOwnLazySlotPtr(v) && (v match {
+          case nir.Val.Local(id, _) => selfSlotKeyOf.get(id).forall(_ == k0)
+          case _                    => true
+        })
+    }
+
+    def matchesLockedSlotKey(k: Any): Boolean =
+      ownLazySlotKeys.contains(k) && lockedOwnSlotKey.forall(_ == k)
+
+    def slotKeyOfOp(op: nir.Op): Option[Any] = op match {
+      case nir.Op.Fieldload(_, base, fg) =>
+        canonicalBaseOf(base).map(cb => (cb, fg)).filter(ownLazySlotKeys.contains)
+      case nir.Op.Fieldstore(_, base, fg, _) =>
+        canonicalBaseOf(base).map(cb => (cb, fg)).filter(ownLazySlotKeys.contains)
+      case _ =>
+        syncPtrOperand(op)
+          .orElse(op match {
+            case nir.Op.Call(_, fn, args) if valRefsLazyVals(fn, lazyLocals) =>
+              lazyCallSlotArg(args)
+            case _ => None
+          })
+          .collect { case nir.Val.Local(id, _) => id }
+          .flatMap(selfSlotKeyOf.get)
+          .filter(ownLazySlotKeys.contains)
     }
 
     // Explicit `LazyVals` retry/wait witness bound to THIS initializer's own
-    // lazy slot (excludes foreign `other.otherLazy` calls and read-only
-    // `LazyVals.get` lookups).
+    // lazy slot (excludes foreign `other.otherLazy` calls, sibling `$lzy`
+    // fields, and read-only `LazyVals.get` lookups).
     def isOwnLazyRetryWitnessOp(op: nir.Op): Boolean = op match {
       case nir.Op.Call(_, fn @ nir.Val.Global(g, _), args) if isLazyRetryCallGlobal(g) =>
-        lazyCallSlotArg(args).forall(isOwnLazySlotPtr)
+        lazyCallSlotArg(args).forall(matchesLockedSlotPtr)
+      case nir.Op.Call(_, nir.Val.Global(g, _), args)
+          if isHelixAtomicRefCall(g) && args.size >= 2 &&
+            matchesLockedSlotPtr(args.head) &&
+            args.tail.exists(valRefsLazyVals(_, lazyLocals)) =>
+        true
       case nir.Op.CmpXchg(_, ptr, exp, des, _, _, _)
-          if isOwnLazySlotPtr(ptr) &&
+          if matchesLockedSlotPtr(ptr) &&
             (valRefsLazyVals(exp, lazyLocals) || valRefsLazyVals(des, lazyLocals)) =>
         true
       case nir.Op.Comp(_, _, l, r) =>
         (valRefsLazyVals(r, lazyLocals) && (l match {
-          case nir.Val.Local(lid, _) => syncLoadSrc.get(lid).exists(isOwnLazySlotPtr)
-          case _                     => false
+          case nir.Val.Local(lid, _) =>
+            syncLoadSrc.get(lid).exists(matchesLockedSlotPtr) ||
+              syncFieldLoadKey.get(lid).exists(matchesLockedSlotKey)
+          case _ => false
         })) ||
           (valRefsLazyVals(l, lazyLocals) && (r match {
-            case nir.Val.Local(rid, _) => syncLoadSrc.get(rid).exists(isOwnLazySlotPtr)
-            case _                     => false
+            case nir.Val.Local(rid, _) =>
+              syncLoadSrc.get(rid).exists(matchesLockedSlotPtr) ||
+                syncFieldLoadKey.get(rid).exists(matchesLockedSlotKey)
+            case _ => false
           }))
-      case nir.Op.Store(_, ptr, v, _, _, _) if isOwnLazySlotPtr(ptr) && valRefsLazyVals(v, lazyLocals) =>
+      case nir.Op.Store(_, ptr, v, _, _, _) if matchesLockedSlotPtr(ptr) && valRefsLazyVals(v, lazyLocals) =>
+        true
+      case nir.Op.Fieldstore(_, base, fg, v)
+          if valRefsLazyVals(v, lazyLocals) &&
+            canonicalBaseOf(base).exists(cb => matchesLockedSlotKey((cb, fg))) =>
         true
       case _ => false
     }
@@ -426,10 +752,14 @@ private[scalanative] object AllocationFastPath {
       b.insts.exists {
         case nir.Inst.Let(_, op, _) =>
           isOwnLazyRetryWitnessOp(op) ||
-            syncPtrOperand(op).exists(isOwnLazySlotPtr) ||
+            syncPtrOperand(op).exists(matchesLockedSlotPtr) ||
             (op match {
+              case nir.Op.Fieldload(_, base, fg) =>
+                canonicalBaseOf(base).exists(cb => matchesLockedSlotKey((cb, fg)))
+              case nir.Op.Fieldstore(_, base, fg, _) =>
+                canonicalBaseOf(base).exists(cb => matchesLockedSlotKey((cb, fg)))
               case nir.Op.Call(_, fn, args) if valRefsLazyVals(fn, lazyLocals) =>
-                lazyCallSlotArg(args).forall(isOwnLazySlotPtr)
+                lazyCallSlotArg(args).forall(matchesLockedSlotPtr)
               case _ => false
             })
         case _ => false
@@ -501,6 +831,7 @@ private[scalanative] object AllocationFastPath {
         bwd
       }
 
+      val newlyLockedKeys = mutable.HashSet.empty[Any]
       val newRetryHeaders = outerHeaders.filter { h =>
         if (strippedHeaders.contains(h)) false
         else {
@@ -532,11 +863,21 @@ private[scalanative] object AllocationFastPath {
                   hops = 2
               }
             }
-            isOwnLazyHeaderBlock(disp)
+            val matched = isOwnLazyHeaderBlock(disp)
+            if (matched && lockedOwnSlotKey.isEmpty) {
+              disp.insts.foreach {
+                case nir.Inst.Let(_, op, _) => slotKeyOfOp(op).foreach(newlyLockedKeys.add)
+                case _                      => ()
+              }
+            }
+            matched
           }
         }
       }
       if (newRetryHeaders.nonEmpty) {
+        if (lockedOwnSlotKey.isEmpty && newlyLockedKeys.size == 1) {
+          lockedOwnSlotKey = newlyLockedKeys.headOption
+        }
         strippedHeaders ++= newRetryHeaders
         curLoops = util.Cycles.members(graph.all.iterator)(b =>
           b.outEdges.iterator.map(_.to).filterNot(strippedHeaders.contains)

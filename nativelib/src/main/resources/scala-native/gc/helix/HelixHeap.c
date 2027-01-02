@@ -4799,11 +4799,12 @@ static void helixHotFreeMagRefillLocked(HelixHeap *heap, uint32_t committed) {
         return;
     }
     // Scale staged magazine cap continuously with committed region count so
-    // small heaps (e.g. 64m/256m = 256 regions) stage at most 16 regions
-    // (batch 8, preventing contiguous-span starvation in `freeHotBitmap` and
-    // keeping `effMin + batch` tight) while large multi-GB heaps
-    // (`committed >= 512`) use the full 32-slot / 16-batch lock-free refill.
-    uint32_t effCap = (committed >= 512U) ? HELIX_HOT_FREE_MAG_CAP : 16U;
+    // compact heaps (e.g. 64m/256m = 256..1024 regions) stage at most 16
+    // regions (batch 8, preventing contiguous-span starvation in
+    // `freeHotBitmap` and keeping `effMin + batch` tight even after heap growth
+    // to 128-256 MiB) while large multi-GB server heaps (`committed >= 1024`)
+    // use the full 32-slot / 16-batch lock-free refill.
+    uint32_t effCap = (committed >= 1024U) ? HELIX_HOT_FREE_MAG_CAP : 16U;
     uint32_t effBatch = effCap >> 1U;
     uint32_t curMag = atomic_load_explicit(&mag->count, memory_order_acquire);
     if (curMag >= effBatch) {
