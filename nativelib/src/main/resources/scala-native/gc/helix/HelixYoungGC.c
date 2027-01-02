@@ -12,6 +12,17 @@ bool HelixCollector_MarkYoungPinnedObject(HelixHeap *heap, Object *obj,
     if (UNLIKELY(obj == NULL)) {
         return false;
     }
+#ifdef GC_ASSERTIONS
+    {
+        assert(rIdx == HelixHeap_RegionIndex(heap, (uintptr_t)obj));
+        HelixRegion *mr = &heap->regions[rIdx];
+        uintptr_t mrBase =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+        uintptr_t mrTop = atomic_load_explicit(&mr->top, memory_order_acquire);
+        assert((uintptr_t)obj >= mrBase && (uintptr_t)obj < mrTop);
+        assert(HelixRegion_HasFlag(mr, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY));
+    }
+#endif
     size_t g = HelixHeap_GranuleIndex(heap, (uintptr_t)obj);
     if (!HelixBitmap_SetAtomic(&heap->youngPinLiveBitmap, g)) {
         return false;
@@ -184,11 +195,14 @@ void helix_workerYoungWeakProc(HelixHeap *heap) {
     helix_resetWorkerPlabs(heap);
 }
 
-void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
+void helix_processYoungWeakSlotsSTW(HelixHeap *heap, bool checkPrunedNonLeaf) {
     // Update or clear unbarriered external WeakSlots pointing into Young CSet
     // strictly inside STW via 8-wide SIMD (`HelixSimd_InHeapMask8`) so mutators
     // cannot observe dying WeakSlot entries, and opportunistically heal
-    // already-forwarded HELIX_CSET_OLD entries.
+    // already-forwarded HELIX_CSET_OLD entries. When `checkPrunedNonLeaf` is
+    // true (post-Phase-F2a final pass), also clear slots pointing into dead
+    // siblings of exact-pruned `!LEAF` Young regions that Phase F2a already
+    // disarmed (`cset == NONE`, `HELIX_BM_FULL`, `allocBitmap == 0`).
     const uintptr_t heapBase = heap->heapBase;
     const size_t heapSpan = heap->heapMaxBytes;
     helix_lockWeakSlots(heap);
@@ -248,6 +262,20 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
                             &slots[i + lane], val,
                             (void *)HelixObject_ForwardedAddr(h));
                     }
+                } else if (UNLIKELY(checkPrunedNonLeaf)) {
+                    HelixRegion *wReg = &heap->regions[rIdx];
+                    HelixRegionState wSt =
+                        (HelixRegionState)atomic_load_explicit(
+                            &wReg->state, memory_order_relaxed);
+                    if (isYoungRegionState(wSt) &&
+                        atomic_load_explicit(&wReg->bitmapState,
+                                             memory_order_acquire) ==
+                            HELIX_BM_FULL &&
+                        !HelixBitmap_Test(&heap->allocBitmap,
+                                          HelixHeap_GranuleIndex(heap, val))) {
+                        (void)helixWeakSlotCasUpdate(&slots[i + lane], val,
+                                                     NULL);
+                    }
                 }
             }
         }
@@ -287,6 +315,18 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
                 if (HelixObject_IsForwardedWord(h)) {
                     (void)helixWeakSlotCasUpdate(
                         &slots[i], val, (void *)HelixObject_ForwardedAddr(h));
+                }
+            } else if (UNLIKELY(checkPrunedNonLeaf)) {
+                HelixRegion *wReg = &heap->regions[rIdx];
+                HelixRegionState wSt = (HelixRegionState)atomic_load_explicit(
+                    &wReg->state, memory_order_relaxed);
+                if (isYoungRegionState(wSt) &&
+                    atomic_load_explicit(&wReg->bitmapState,
+                                         memory_order_acquire) ==
+                        HELIX_BM_FULL &&
+                    !HelixBitmap_Test(&heap->allocBitmap,
+                                      HelixHeap_GranuleIndex(heap, val))) {
+                    (void)helixWeakSlotCasUpdate(&slots[i], val, NULL);
                 }
             }
         }
@@ -4569,9 +4609,6 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     }
     uint64_t fyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
 
-    helix_processYoungWeakSlotsSTW(heap);
-    uint64_t fyT3 = dbgTiming ? Time_current_nanos() : 0ULL;
-
     if (coRunningOldMark) {
         // Flush mutator SATB buffers and rewrite/prune Young-only Old Mark
         // queues while both mutators and helix_workerOldMark threads are paused
@@ -4588,12 +4625,25 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     if (!concurrentYoungWeak) {
         // Fast path (< 64 WeakRefs total across all worker chunks): drain
         // inline in Finish-Young STW with zero extra safepoint overhead.
+        // External `weakSlotRegions` are processed once strictly AFTER Phase
+        // F2a late rescue & dual-bitmap pruning below.
         helix_workerYoungWeakProc(heap);
     } else {
-        // Concurrent WeakReference processing: arm
-        // HELIX_WEAK_PROC_YOUNG inside Finish-Young STW before resuming
-        // mutators so weak_ref_get/refers_to cannot resurrect dying referents
-        // while parallel workers drain youngWeakRefQueue outside STW.
+        // Concurrent WeakReference processing:
+        // 1) Pre-clear/update unbarriered external `weakSlotRegions` BEFORE
+        //    releasing Finish-Young STW so mutators running during Window-B
+        //    cannot read a pre-existing dying WeakSlot onto their stack (which
+        //    Reclaim-Young STW does not re-scan) or resurrect dying targets.
+        //    A second pass runs inside Reclaim-Young STW strictly AFTER
+        //    Window-B rescue and Phase F2a pruning to handle any WeakSlots
+        //    registered or written during Window-B as well as exact-pruned
+        //    `!LEAF` regions.
+        // 2) Arm `HELIX_WEAK_PROC_YOUNG` before resuming mutators so
+        //    `weak_ref_get`/`refers_to` cannot resurrect dying referents while
+        //    parallel workers drain `youngWeakRefQueue` outside STW.
+        uint64_t fyPreWeakT0 = dbgTiming ? Time_current_nanos() : 0ULL;
+        helix_processYoungWeakSlotsSTW(heap, false);
+        uint64_t fyPreWeakT1 = dbgTiming ? Time_current_nanos() : 0ULL;
         atomic_fetch_or_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
             HELIX_WEAK_PROC_YOUNG, memory_order_release);
@@ -4602,27 +4652,31 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
         bool switchedWeak = helix_enterUnmanagedForGcWork(callerIsMutator);
         if (UNLIKELY(dbgTiming &&
-                     (fyT4 - fyT0) >=
+                     (fyPreWeakT1 - fyT0) >=
                          (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
+            uint64_t preWeakNs = (fyPreWeakT1 >= fyPreWeakT0)
+                                     ? (fyPreWeakT1 - fyPreWeakT0)
+                                     : 0ULL;
             if (diagThreshY > 0ULL) {
-                fprintf(
-                    stderr,
-                    "[HELIX_DIAG_FY] total=%.3fms evac=%.3fms "
-                    "rescue=%.3fms weak=%.3fms coOld=%.3fms "
-                    "reclaim=0.000ms coRun=%d concWeak=1 evacW=%u "
-                    "evacChunks=%zu\n",
-                    (double)(fyT4 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
-                    (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
-                    (double)(fyT4 - fyT3) / 1e6, (int)coRunningOldMark,
-                    diagFyEvacW, diagFyEvacChunks);
+                fprintf(stderr,
+                        "[HELIX_DIAG_FY] total=%.3fms evac=%.3fms "
+                        "rescue=%.3fms weak=%.3fms coOld=%.3fms "
+                        "reclaim=0.000ms coRun=%d concWeak=1 evacW=%u "
+                        "evacChunks=%zu\n",
+                        (double)(fyPreWeakT1 - fyT0) / 1e6,
+                        (double)(fyT1 - fyT0) / 1e6,
+                        (double)(fyT2 - fyT1) / 1e6, (double)preWeakNs / 1e6,
+                        (double)(fyT4 - fyT2) / 1e6, (int)coRunningOldMark,
+                        diagFyEvacW, diagFyEvacChunks);
             } else {
                 GC_LOG_DEBUG(
                     "Helix Finish-Young STW slow (%.3fms, concWeak=1): "
                     "evac=%.3fms rescue=%.3fms weak=%.3fms coOld=%.3fms "
                     "coRun=%d",
-                    (double)(fyT4 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
-                    (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
-                    (double)(fyT4 - fyT3) / 1e6, (int)coRunningOldMark);
+                    (double)(fyPreWeakT1 - fyT0) / 1e6,
+                    (double)(fyT1 - fyT0) / 1e6, (double)(fyT2 - fyT1) / 1e6,
+                    (double)preWeakNs / 1e6, (double)(fyT4 - fyT2) / 1e6,
+                    (int)coRunningOldMark);
             }
         }
         HelixHeap_RunYoungWeakProcTask(heap);
@@ -4705,6 +4759,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     uint32_t endWordLimit = (committedEnd + 63U) >> 6;
     uint32_t *nlEntries = heap->youngReclaimIds;
     uint32_t nlCount = 0U;
+    bool hasPrunedNonLeaf = false;
     if (UNLIKELY(youngPinnedTraceCount > 0U)) {
         bool hasLateRescue = false;
         for (uint32_t w = 0U; w < endWordLimit; w++) {
@@ -4868,7 +4923,21 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             HelixFootprint_Free(HELIX_FOOTPRINT_RUNTIME_BUFFERS, f2aItems,
                                 (size_t)nlCount * sizeof(HelixStwPruneF2aItem));
         }
+        hasPrunedNonLeaf = (nlCount > 0U && !hasLateRescue);
     }
+
+    // Finalize external `weakSlotRegions` strictly AFTER Window-B (when
+    // `concurrentYoungWeak` ran) and Phase F2a late rescue / dual-bitmap
+    // pruning so:
+    //  1) any WeakSlot registered or mutated during Window-B targeting Young
+    //     CSet / `YOUNG_EAGER_LEAF` / `YOUNG_PINNED` is updated or cleared,
+    //  2) late-rescued `!LEAF` regions keep valid WeakSlots intact, and
+    //  3) exact-pruned dead siblings (`cset == NONE`, `HELIX_BM_FULL`,
+    //     `allocBitmap == 0`) are cleared before `HelixVerify_CheckSTW` and
+    //     region reclamation.
+    uint64_t fyWeakT0 = dbgTiming ? Time_current_nanos() : 0ULL;
+    helix_processYoungWeakSlotsSTW(heap, hasPrunedNonLeaf);
+    uint64_t fyWeakT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     // Prune dead `specialObjects` strictly AFTER Phase F2a late rescue &
     // dual-bitmap pruning so late-rescued `!LEAF` regions never lose live
@@ -5846,11 +5915,14 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     if (UNLIKELY(dbgTiming && !concurrentYoungWeak &&
                  (fyT5 - fyT0) >=
                      (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
+        uint64_t fyWeakNs =
+            (fyWeakT1 >= fyWeakT0) ? (fyWeakT1 - fyWeakT0) : 0ULL;
         uint64_t fySpecNs =
             (fySpecT1 >= fySpecT0) ? (fySpecT1 - fySpecT0) : 0ULL;
         uint64_t fyTailNs = (fyT5 >= fyT4) ? (fyT5 - fyT4) : 0ULL;
+        uint64_t fyWeakAndSpecNs = fyWeakNs + fySpecNs;
         uint64_t fyRecNs =
-            (fyTailNs >= fySpecNs) ? (fyTailNs - fySpecNs) : 0ULL;
+            (fyTailNs >= fyWeakAndSpecNs) ? (fyTailNs - fyWeakAndSpecNs) : 0ULL;
         if (diagThreshY > 0ULL) {
             fprintf(stderr,
                     "[HELIX_DIAG_FY] total=%.3fms evac=%.3fms rescue=%.3fms "
@@ -5859,8 +5931,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     "freePreRec=%u oldGrp=%d copyKB=%llu promoKB=%llu evacW=%u "
                     "evacChunks=%zu\n",
                     (double)(fyT5 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
-                    (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
-                    (double)(fyT4 - fyT3) / 1e6, (double)fySpecNs / 1e6,
+                    (double)(fyT2 - fyT1) / 1e6, (double)fyWeakNs / 1e6,
+                    (double)(fyT4 - fyT2) / 1e6, (double)fySpecNs / 1e6,
                     (double)fyRecNs / 1e6, (int)coRunningOldMark,
                     emergencyPinnedYoung, reclaimed, csetCount, freeNow,
                     freeBeforeReclaim, (int)coRunningOldGroup,
@@ -5868,34 +5940,36 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     (unsigned long long)(promotedBytes >> 10), diagFyEvacW,
                     diagFyEvacChunks);
         } else {
-            GC_LOG_DEBUG(
-                "Helix Finish-Young STW slow (%.3fms): evac=%.3fms "
-                "rescue=%.3fms weak=%.3fms coOld=%.3fms spec=%.3fms "
-                "reclaim=%.3fms coRun=%d",
-                (double)(fyT5 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
-                (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
-                (double)(fyT4 - fyT3) / 1e6, (double)fySpecNs / 1e6,
-                (double)fyRecNs / 1e6, (int)coRunningOldMark);
+            GC_LOG_DEBUG("Helix Finish-Young STW slow (%.3fms): evac=%.3fms "
+                         "rescue=%.3fms weak=%.3fms coOld=%.3fms spec=%.3fms "
+                         "reclaim=%.3fms coRun=%d",
+                         (double)(fyT5 - fyT0) / 1e6,
+                         (double)(fyT1 - fyT0) / 1e6,
+                         (double)(fyT2 - fyT1) / 1e6, (double)fyWeakNs / 1e6,
+                         (double)(fyT4 - fyT2) / 1e6, (double)fySpecNs / 1e6,
+                         (double)fyRecNs / 1e6, (int)coRunningOldMark);
         }
     } else if (UNLIKELY(dbgTiming && concurrentYoungWeak && ryT0 > 0ULL &&
                         fyT5 >= ryT0 &&
                         (fyT5 - ryT0) >=
                             (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
+        uint64_t fyWeakNs =
+            (fyWeakT1 >= fyWeakT0) ? (fyWeakT1 - fyWeakT0) : 0ULL;
         uint64_t fySpecNs =
             (fySpecT1 >= fySpecT0) ? (fySpecT1 - fySpecT0) : 0ULL;
         if (diagThreshY > 0ULL) {
             fprintf(stderr,
-                    "[HELIX_DIAG_RY] total=%.3fms spec=%.3fms coRun=%d "
-                    "emPin=%u reclaimed=%u scrub=%u\n",
-                    (double)(fyT5 - ryT0) / 1e6, (double)fySpecNs / 1e6,
-                    (int)coRunningOldMark, emergencyPinnedYoung, reclaimed,
-                    scrubCount);
+                    "[HELIX_DIAG_RY] total=%.3fms weak=%.3fms spec=%.3fms "
+                    "coRun=%d emPin=%u reclaimed=%u scrub=%u\n",
+                    (double)(fyT5 - ryT0) / 1e6, (double)fyWeakNs / 1e6,
+                    (double)fySpecNs / 1e6, (int)coRunningOldMark,
+                    emergencyPinnedYoung, reclaimed, scrubCount);
         } else {
-            GC_LOG_DEBUG("Helix Reclaim-Young STW slow (%.3fms): spec=%.3fms "
-                         "coRun=%d emPin=%u reclaimed=%u scrub=%u",
-                         (double)(fyT5 - ryT0) / 1e6, (double)fySpecNs / 1e6,
-                         (int)coRunningOldMark, emergencyPinnedYoung, reclaimed,
-                         scrubCount);
+            GC_LOG_DEBUG("Helix Reclaim-Young STW slow (%.3fms): weak=%.3fms "
+                         "spec=%.3fms coRun=%d emPin=%u reclaimed=%u scrub=%u",
+                         (double)(fyT5 - ryT0) / 1e6, (double)fyWeakNs / 1e6,
+                         (double)fySpecNs / 1e6, (int)coRunningOldMark,
+                         emergencyPinnedYoung, reclaimed, scrubCount);
         }
     }
     if (UNLIKELY(diagThreshY > 0ULL)) {

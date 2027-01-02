@@ -4083,24 +4083,31 @@ HELIX_COLD void HelixHeap_AfterForkChild(HelixHeap *heap) {
            sizeof(heap->activeMediumLeafLastCursor));
     for (uint32_t i = 0; i < committed; i++) {
         HelixRegion *r = &heap->regions[i];
-        if (heap->csetTable != NULL &&
-            atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
-                                 memory_order_relaxed) != HELIX_CSET_NONE) {
-            uint8_t oldCSet = atomic_load_explicit(
-                (_Atomic(uint8_t) *)&heap->csetTable[i], memory_order_relaxed);
-            if (HelixHeap_IsYoungPinnedCSet(oldCSet) &&
-                HelixHeap_HasYoungPinProbeBitmap(heap) &&
-                heap->youngPinLiveBitmap.words != NULL) {
-                uintptr_t pBase =
-                    HelixRegion_Base(heap->heapBase, heap->regionShift, i);
-                size_t gStart = HelixHeap_GranuleIndex(heap, pBase);
-                size_t gCount =
-                    heap->regionSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
-                HelixBitmap_ClearAlignedRange(&heap->youngPinLiveBitmap, gStart,
-                                              gStart + gCount);
-            }
+        uint8_t oldCSet =
+            (heap->csetTable != NULL)
+                ? atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
+                                       memory_order_relaxed)
+                : HELIX_CSET_NONE;
+        if (oldCSet != HELIX_CSET_NONE) {
             atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
                                   HELIX_CSET_NONE, memory_order_relaxed);
+        }
+        // Clear `youngPinLiveBitmap` whenever EITHER the region was in a
+        // pinned-Young CSet OR `YOUNG_PIN_BM_DIRTY` is still set (e.g., a
+        // deferred `RECLAIMING` region or a live `conservativeKeep` /
+        // `dekkerBackoff` region whose `csetTable[i]` is already `NONE`)
+        // strictly BEFORE clearing `YOUNG_PIN_BM_DIRTY` below so the child
+        // never violates `YOUNG_PIN_BM_DIRTY == 0 => youngPinLiveBitmap == 0`.
+        if ((HelixHeap_IsYoungPinnedCSet(oldCSet) ||
+             HelixRegion_HasFlag(r, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY)) &&
+            HelixHeap_HasYoungPinProbeBitmap(heap) &&
+            heap->youngPinLiveBitmap.words != NULL) {
+            uintptr_t pBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+            size_t gStart = HelixHeap_GranuleIndex(heap, pBase);
+            size_t gCount = heap->regionSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
+            HelixBitmap_ClearAlignedRange(&heap->youngPinLiveBitmap, gStart,
+                                          gStart + gCount);
         }
         atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
         // If the parent forked mid-Young-GC after Init-Young STW tenured a
@@ -5086,6 +5093,10 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
                           memory_order_relaxed);
     // Conservative superset order (Inactive -> Active): set summary bitmap bits
     // BEFORE publishing active `r->state`.
+#ifdef GC_ASSERTIONS
+    assert(atomic_load_explicit(&r->state, memory_order_relaxed) ==
+           HELIX_REGION_FREE);
+#endif
     helixUpdateRegionBitmaps(heap, id, newState, initFlags);
     atomic_store_explicit(&r->state, (int)newState, memory_order_release);
     HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_FREE, newState);
@@ -5513,6 +5524,14 @@ activate_region_locked:;
     // Conservative superset order (Inactive -> Active): set summary bitmap bits
     // BEFORE publishing active `r->state` so concurrent Fast Gear scanners
     // never leap over a freshly activated region.
+#ifdef GC_ASSERTIONS
+    {
+        HelixRegionState prevSt = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        assert(prevSt == HELIX_REGION_FREE ||
+               prevSt == HELIX_REGION_RECLAIMING);
+    }
+#endif
     helixUpdateRegionBitmaps(heap, id, newState, initFlags);
     atomic_store_explicit(&r->state, (int)newState, memory_order_release);
     HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_FREE, newState);
@@ -6352,6 +6371,10 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
                 }
                 uint32_t flags =
                     atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
+#ifdef GC_ASSERTIONS
+                assert(atomic_load_explicit(&r->state, memory_order_relaxed) ==
+                       HELIX_REGION_RECLAIMING);
+#endif
                 helixUpdateRegionBitmaps(heap, r->id, HELIX_REGION_OLD, flags);
                 atomic_store_explicit(&r->state, HELIX_REGION_OLD,
                                       memory_order_release);

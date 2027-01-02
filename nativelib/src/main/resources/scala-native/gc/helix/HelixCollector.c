@@ -938,6 +938,21 @@ static void rescuePinnedCSetSlotVisitor(HelixHeap *heap, void *slot,
                 tObj = HelixHeap_FindObjectContaining(heap, val);
             }
             if (tObj != NULL) {
+#ifdef GC_ASSERTIONS
+                {
+                    assert(targetR ==
+                           HelixHeap_RegionIndex(heap, (uintptr_t)tObj));
+                    HelixRegion *trChk = &heap->regions[targetR];
+                    uintptr_t trBase = HelixRegion_Base(
+                        heap->heapBase, heap->regionShift, targetR);
+                    uintptr_t trTop =
+                        atomic_load_explicit(&trChk->top, memory_order_acquire);
+                    assert((uintptr_t)tObj >= trBase &&
+                           (uintptr_t)tObj < trTop);
+                    assert(HelixRegion_HasFlag(
+                        trChk, HELIX_REGION_FLAG_YOUNG_PIN_BM_DIRTY));
+                }
+#endif
                 HelixBitmap_SetAtomic(
                     &heap->youngPinLiveBitmap,
                     HelixHeap_GranuleIndex(heap, (uintptr_t)tObj));
