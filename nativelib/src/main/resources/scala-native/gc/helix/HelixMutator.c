@@ -1495,6 +1495,37 @@ NOINLINE void HelixMutatorThread_PreFlushOldLvbSlow(MutatorThread *self) {
     }
 }
 
+NOINLINE void
+HelixMutatorThread_PreFlushBeforeUnmanagedSlow(MutatorThread *self) {
+    if (UNLIKELY(!helixHeap.initialized ||
+                 !HelixMutatorThread_CanUseThreadLocalGcBuffers(self))) {
+        return;
+    }
+    if (UNLIKELY(self->satb.count > 0U)) {
+        uint32_t req = atomic_load_explicit(&helixHeap.satbHandshakeEpoch,
+                                            memory_order_acquire);
+        HelixBarrier_FlushSatbHandshakeSlow(&helixHeap, self, req);
+    }
+    uint8_t lvbMask = self->lvbPendingMask;
+    if (UNLIKELY(lvbMask != 0U)) {
+        if ((lvbMask & HELIX_MUTATOR_PENDING_YOUNG_LVB) != 0U) {
+            if (self->youngLvbBuf.count > 0U) {
+                HelixBarrier_FlushMutatorYoungLvb(&helixHeap, self);
+            } else {
+                self->lvbPendingMask &=
+                    (uint8_t)~HELIX_MUTATOR_PENDING_YOUNG_LVB;
+            }
+        }
+        if ((lvbMask & HELIX_MUTATOR_PENDING_OLD_LVB) != 0U) {
+            if (self->oldLvbBuf.count > 0U) {
+                HelixBarrier_FlushMutatorOldLvb(&helixHeap, self);
+            } else {
+                self->lvbPendingMask &= (uint8_t)~HELIX_MUTATOR_PENDING_OLD_LVB;
+            }
+        }
+    }
+}
+
 NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     if (self == NULL)
         return;

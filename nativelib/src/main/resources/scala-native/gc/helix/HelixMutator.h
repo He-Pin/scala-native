@@ -582,11 +582,15 @@ extern atomic_bool HelixSynchronizer_stopThreads;
 // coordinator contexts (`HelixSynchronizer_stopThreads == true`, e.g.
 // `HelixStableRef_EvacuateCSetRootsSTW`) MUST bypass thread-local buffers and
 // publish directly to global work queues / shared copy pools.
-static inline bool
-HelixMutatorThread_CanUseThreadLocalGcBuffers(const MutatorThread *self) {
+static inline bool HelixMutatorThread_IsManagedFast(const MutatorThread *self) {
     return self != NULL &&
            atomic_load_explicit(&self->state, memory_order_relaxed) ==
-               GC_MutatorThreadState_Managed &&
+               GC_MutatorThreadState_Managed;
+}
+
+static inline bool
+HelixMutatorThread_CanUseThreadLocalGcBuffers(const MutatorThread *self) {
+    return HelixMutatorThread_IsManagedFast(self) &&
            !atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                  memory_order_relaxed);
 }
@@ -679,14 +683,16 @@ NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
 NOINLINE void HelixMutatorThread_PreFlushSatbSlow(MutatorThread *self);
 NOINLINE void HelixMutatorThread_PreFlushYoungLvbSlow(MutatorThread *self);
 NOINLINE void HelixMutatorThread_PreFlushOldLvbSlow(MutatorThread *self);
+NOINLINE void
+HelixMutatorThread_PreFlushBeforeUnmanagedSlow(MutatorThread *self);
 
 // Zero-overhead thread-local fast-gate for flushing buffered SATB entries
 // before transitioning a Managed mutator into Unmanaged runtime waits or bulk
-// page zeroing/madvise (keeps `HelixMutatorThread_SwitchState` pure for
-// STW-coordinator roots while preventing `unmgdPending` SATB handshake
-// fallbacks).
+// page zeroing/madvise (checks strictly thread-local `satb.count` BEFORE
+// loading global `HelixSynchronizer_stopThreads` in the slow path so >99.9% of
+// `@blocking` syscalls touch zero shared cache lines).
 static inline void HelixMutatorThread_PreFlushSatb(MutatorThread *self) {
-    if (UNLIKELY(HelixMutatorThread_CanUseThreadLocalGcBuffers(self) &&
+    if (UNLIKELY(HelixMutatorThread_IsManagedFast(self) &&
                  self->satb.count > 0U)) {
         HelixMutatorThread_PreFlushSatbSlow(self);
     }
@@ -695,9 +701,9 @@ static inline void HelixMutatorThread_PreFlushSatb(MutatorThread *self) {
 // Hot-line fast-gate (`lvbPendingMask` shares `self->state`'s cache line) for
 // flushing buffered Young LVB To-Space copies before entering Unmanaged waits
 // so concurrent Young workers drain reachable subgraphs outside STW without
-// touching cold-tail cache lines on empty `@blocking` syscalls.
+// touching cold-tail or shared global cache lines on empty `@blocking` calls.
 static inline void HelixMutatorThread_PreFlushYoungLvb(MutatorThread *self) {
-    if (UNLIKELY(HelixMutatorThread_CanUseThreadLocalGcBuffers(self) &&
+    if (UNLIKELY(HelixMutatorThread_IsManagedFast(self) &&
                  (self->lvbPendingMask & HELIX_MUTATOR_PENDING_YOUNG_LVB) !=
                      0U)) {
         HelixMutatorThread_PreFlushYoungLvbSlow(self);
@@ -708,7 +714,7 @@ static inline void HelixMutatorThread_PreFlushYoungLvb(MutatorThread *self) {
 // flushing buffered Old Phase 4 LVB copies before entering Unmanaged waits so
 // Phase 4.3b drains them concurrently outside Finish-Group-g STW.
 static inline void HelixMutatorThread_PreFlushOldLvb(MutatorThread *self) {
-    if (UNLIKELY(HelixMutatorThread_CanUseThreadLocalGcBuffers(self) &&
+    if (UNLIKELY(HelixMutatorThread_IsManagedFast(self) &&
                  (self->lvbPendingMask & HELIX_MUTATOR_PENDING_OLD_LVB) !=
                      0U)) {
         HelixMutatorThread_PreFlushOldLvbSlow(self);
@@ -717,20 +723,14 @@ static inline void HelixMutatorThread_PreFlushOldLvb(MutatorThread *self) {
 
 static inline void
 HelixMutatorThread_PreFlushBeforeUnmanaged(MutatorThread *self) {
-    if (UNLIKELY(!HelixMutatorThread_CanUseThreadLocalGcBuffers(self))) {
-        return;
-    }
-    if (UNLIKELY(self->satb.count > 0U)) {
-        HelixMutatorThread_PreFlushSatbSlow(self);
-    }
-    uint8_t lvbMask = self->lvbPendingMask;
-    if (UNLIKELY(lvbMask != 0U)) {
-        if ((lvbMask & HELIX_MUTATOR_PENDING_YOUNG_LVB) != 0U) {
-            HelixMutatorThread_PreFlushYoungLvbSlow(self);
-        }
-        if ((lvbMask & HELIX_MUTATOR_PENDING_OLD_LVB) != 0U) {
-            HelixMutatorThread_PreFlushOldLvbSlow(self);
-        }
+    // Check strictly thread-local `state == Managed` and buffer indicators
+    // BEFORE loading global `HelixSynchronizer_stopThreads` inside the
+    // NOINLINE slow path so >99.9% of `@blocking` syscalls touch zero shared
+    // cache lines, inline call sites stay compact, and already-Unmanaged
+    // callers never read non-atomic buffer fields concurrently with STW flush.
+    if (UNLIKELY(HelixMutatorThread_IsManagedFast(self) &&
+                 (self->lvbPendingMask != 0U || self->satb.count > 0U))) {
+        HelixMutatorThread_PreFlushBeforeUnmanagedSlow(self);
     }
 }
 NOINLINE MutatorThread *HelixMutatorThread_Current(void);

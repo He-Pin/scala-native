@@ -4303,8 +4303,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // Work-bounded single-STW micro-Young fast path:
     // When no Old GC phase co-runs, free headroom is healthy, and recent
     // empirical survival & dirty-card work are tiny, attempt bounded
-    // synchronous evacuation inside Init-Young STW (hard-capped at <=512 dirty
-    // cards, <=128 KiB copied, <=8192 traced objects, and <=350 us wall-clock).
+    // synchronous evacuation inside Init-Young STW (hard-capped at <=768 dirty
+    // cards, <=192 KiB copied, <=8192 traced objects, and <=350 us wall-clock).
     // If all work completes within budget, we skip arming `evacActive` (0%
     // load-barrier slow-path duty cycle) and merge Init-Young + Finish-Young
     // into one sub-ms STW pause; if the budget is exceeded, we arm
@@ -4340,8 +4340,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 !atomic_load_explicit(&heap->raceJitterEnabled,
                                       memory_order_relaxed) &&
                 yCntMicro >= 4ULL && ewmaSurvMicro < 25ULL &&
-                peakSurvMicro < 50ULL && lastCardsMicro <= 512U &&
-                lastCopiedMicro <= ((uint64_t)128U << 10) && !pinRootOvMicro &&
+                peakSurvMicro < 50ULL && lastCardsMicro <= 768U &&
+                lastCopiedMicro <= ((uint64_t)192U << 10) && !pinRootOvMicro &&
                 pinRootCntMicro <= 256U &&
                 snapshotCards <= ((size_t)1024U << 10);
             if (tryMicroStw) {
@@ -4353,8 +4353,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 atomic_store_explicit(&heap->youngCardCursor, 0,
                                       memory_order_release);
                 HelixYoungStwBudget microBudget = {
-                    .maxDirtyCards = 512U,
-                    .maxCopiedBytes = (uint64_t)128U << 10,
+                    .maxDirtyCards = 768U,
+                    .maxCopiedBytes = (uint64_t)192U << 10,
                     .maxStep2Objs = 8192U,
                     .deadlineNs = Time_current_nanos() + 350000ULL,
                     .cardsScanned = 0U,
