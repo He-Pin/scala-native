@@ -13142,6 +13142,32 @@ class HelixLoweringTest extends CodeGenSpec {
           |        LockSupport.parkNanos(1L)
           |      }
           |    }
+          |  lazy val otherLazy: Int = {
+          |    val cur = seed.a
+          |    if (cur != null) 7 else 3
+          |  }
+          |
+          |  lazy val loopReadingOwnOtherLazy: Int = {
+          |    var i = 0
+          |    var acc = 0
+          |    while (i < 64) {
+          |      acc += otherLazy
+          |      val box = new ColdBox(seed, extra)
+          |      if (box.a != null) acc += 1
+          |      i += 1
+          |    }
+          |    acc
+          |  }
+          |
+          |  lazy val volatileLoopWithOtherLazy: Int = {
+          |    var acc = 0
+          |    while (volCount > 0) {
+          |      val cur = volCount
+          |      volCount = cur - 1
+          |      acc += otherLazy
+          |      val box = new ColdBox(seed, extra)
+          |      if (box.a != null) acc += 1
+          |    }
           |    acc
           |  }
           |}
@@ -13165,6 +13191,8 @@ class HelixLoweringTest extends CodeGenSpec {
           |    println(h.loopingLazy)
           |    println(h.volatileLoopLazy)
           |    println(h.atomicLoopLazy)
+          |    println(h.loopReadingOwnOtherLazy)
+          |    println(h.volatileLoopWithOtherLazy)
           |    if (args.length == 777) failWithStore(b, new Object)
           |    if (args.length == 888) {
           |      val p = stackalloc[Byte](8)
@@ -13286,6 +13314,10 @@ class HelixLoweringTest extends CodeGenSpec {
       val volatileLazyOpt =
         lazyDefns.find(_.name.show.contains("volatileLoopLazy"))
       val atomicLazyOpt = lazyDefns.find(_.name.show.contains("atomicLoopLazy"))
+      val loopReadingLazyOpt =
+        lazyDefns.find(_.name.show.contains("loopReadingOwnOtherLazy"))
+      val volWithOtherLazyOpt =
+        lazyDefns.find(_.name.show.contains("volatileLoopWithOtherLazy"))
       assertTrue(
         "Expected standalone simpleLazy initializer defn",
         simpleLazyOpt.isDefined
@@ -13301,6 +13333,14 @@ class HelixLoweringTest extends CodeGenSpec {
       assertTrue(
         "Expected standalone atomicLoopLazy initializer defn",
         atomicLazyOpt.isDefined
+      )
+      assertTrue(
+        "Expected standalone loopReadingOwnOtherLazy initializer defn",
+        loopReadingLazyOpt.isDefined
+      )
+      assertTrue(
+        "Expected standalone volatileLoopWithOtherLazy initializer defn",
+        volWithOtherLazyOpt.isDefined
       )
       simpleLazyOpt.foreach { sOrig =>
         val hotBlocks = AllocationFastPath.computeHotLoopBlocks(
@@ -13361,7 +13401,9 @@ class HelixLoweringTest extends CodeGenSpec {
       }
       Seq(
         "volatileLoopLazy" -> volatileLazyOpt,
-        "atomicLoopLazy" -> atomicLazyOpt
+        "atomicLoopLazy" -> atomicLazyOpt,
+        "loopReadingOwnOtherLazy" -> loopReadingLazyOpt,
+        "volatileLoopWithOtherLazy" -> volWithOtherLazyOpt
       ).foreach {
         case (label, optDefn) =>
           optDefn.foreach { origD =>
@@ -13666,6 +13708,115 @@ class HelixLoweringTest extends CodeGenSpec {
             _.id == objCasRetry
           )
         )
+
+        // (d) Synthetic regression for Bug 3:
+        //     - A user loop whose header checks `i < n` and whose 1-hop body
+        //       calls `scalanative_lazyval_wait` (e.g. inlined foreign/other
+        //       lazy val read) must NOT be stripped.
+        //     - A user loop whose header syncs on `self`'s ordinary `@volatile`
+        //       field (`volPtr`) while its body invokes `LazyVals.wait4Notification`
+        //       on a distinct `bitmapPtr` must NOT be stripped.
+        val b3Entry = fresh()
+        val b3UserHdr = fresh()
+        val b3UserBody = fresh()
+        val b3Exit = fresh()
+        val b3Self = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val b3VolPtr = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val b3BitPtr = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val b3VolVal = nir.Val.Local(fresh(), nir.Type.Int)
+        val b3Cond = nir.Val.Local(fresh(), nir.Type.Bool)
+        val b3Mod = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val wait4Fn = nir.Val.Global(
+          nir.Global.Member(
+            nir.Global.Top("scala.scalanative.runtime.LazyVals$"),
+            nir.Sig.Method(
+              "wait4Notification",
+              Seq(nir.Type.Ptr, nir.Type.Long, nir.Type.Int, nir.Type.Unit)
+            )
+          ),
+          nir.Type.Ptr
+        )
+        val volSelfWithLazyBodyInsts = Seq(
+          nir.Inst.Label(b3Entry, Seq(b3Self)),
+          nir.Inst.Let(
+            b3Mod.id,
+            nir.Op.Module(
+              nir.Global.Top("scala.scalanative.runtime.LazyVals$")
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            b3VolPtr.id,
+            nir.Op.Elem(
+              nir.Type.Ptr,
+              b3Self,
+              Seq(nir.Val.Int(0), nir.Val.Int(2))
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            b3BitPtr.id,
+            nir.Op.Elem(
+              nir.Type.Ptr,
+              b3Self,
+              Seq(nir.Val.Int(0), nir.Val.Int(1))
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Jump(nir.Next.Label(b3UserHdr, Nil)),
+          nir.Inst.Label(b3UserHdr, Nil),
+          nir.Inst.Let(
+            b3VolVal.id,
+            nir.Op.Load(
+              nir.Type.Int,
+              b3VolPtr,
+              Some(nir.MemoryOrder.Acquire)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            b3Cond.id,
+            nir.Op.Comp(nir.Comp.Sgt, nir.Type.Int, b3VolVal, nir.Val.Int(0)),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            b3Cond,
+            nir.Next.Label(b3UserBody, Nil),
+            nir.Next.Label(b3Exit, Nil)
+          ),
+          nir.Inst.Label(b3UserBody, Nil),
+          nir.Inst.Let(
+            fresh(),
+            nir.Op.Call(
+              nir.Type.Function(
+                Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Long, nir.Type.Int),
+                nir.Type.Unit
+              ),
+              wait4Fn,
+              Seq(b3Mod, b3BitPtr, nir.Val.Long(1L), nir.Val.Int(0))
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Jump(nir.Next.Label(b3UserHdr, Nil)),
+          nir.Inst.Label(b3Exit, Nil),
+          nir.Inst.Ret(nir.Val.Int(0))
+        )
+        val volSelfDefn = nir.Defn.Define(
+          nir.Attrs.None,
+          lzyName,
+          nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Int),
+          volSelfWithLazyBodyInsts
+        )
+        val volSelfHot = AllocationFastPath.computeHotLoopBlocks(
+          volSelfDefn,
+          nir.ControlFlow.Graph(volSelfWithLazyBodyInsts)
+        )
+        assertTrue(
+          "User loop header syncing on `self`'s ordinary @volatile field with LazyVals in its body must stay hot",
+          volSelfHot.exists(_.id == b3UserHdr) && volSelfHot.exists(
+            _.id == b3UserBody
+          )
+        )
       }
     }
 
@@ -13697,7 +13848,12 @@ class HelixLoweringTest extends CodeGenSpec {
             ) =>
           d
       }
-      Seq("volatileLoopLazy", "atomicLoopLazy").foreach { label =>
+      Seq(
+        "volatileLoopLazy",
+        "atomicLoopLazy",
+        "loopReadingOwnOtherLazy",
+        "volatileLoopWithOtherLazy"
+      ).foreach { label =>
         lazyST.find(_.name.show.contains(label)).foreach { d =>
           val hot = AllocationFastPath.computeHotLoopBlocks(
             d,
