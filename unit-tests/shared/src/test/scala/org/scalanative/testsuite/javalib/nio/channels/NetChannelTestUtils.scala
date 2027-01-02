@@ -14,8 +14,20 @@ object NetChannelTestUtils {
   /** Upper bound for any wait in these tests, in milliseconds. */
   final val Bound = 20000L
 
+  /** Upper bound for a whole test, in milliseconds. */
+  final val TestBound = 300000L
+
   /** How long a thread is given to block before it is disturbed. */
   final val SettleMillis = 100L
+
+  /** Polls `cond` until it holds or Bound passes. */
+  def eventually(what: String)(cond: => Boolean): Unit = {
+    val deadline = System.currentTimeMillis() + Bound
+    while (!cond) {
+      if (System.currentTimeMillis() > deadline) fail(s"timed out: $what")
+      Thread.sleep(5)
+    }
+  }
 
   def loopback: InetAddress = InetAddress.getLoopbackAddress()
 
@@ -145,6 +157,15 @@ object NetChannelTestUtils {
     buf
   }
 
+  /** Names, states and stacks (empty on Native) of the live threads. */
+  def threadDump(): String = {
+    val threads = new Array[Thread](256)
+    threads
+      .take(Thread.enumerate(threads))
+      .flatMap(t => s"${t.getName()}: ${t.getState()}" +: t.getStackTrace())
+      .mkString("\n")
+  }
+
   def daemon(name: String)(body: => Unit): Thread =
     startDaemon(name, () => body)
 
@@ -191,6 +212,9 @@ object NetChannelTestUtils {
       s"$name did not start",
       started.await(Bound, TimeUnit.MILLISECONDS)
     )
+
+    /** Gives `op` time to block. */
+    def settle(millis: Long = SettleMillis): Unit = Thread.sleep(millis)
 
     def awaitDone(): Unit = {
       thread.join(Bound)

@@ -1071,12 +1071,8 @@ private object VirtualThreadMonitorLivenessTest {
       List.fill(count)(timers.poll())
     }
 
-    def newThread(task: Runnable): Thread = {
-      val previous = VirtualThread.defaultScheduler
-      VirtualThread.setDefaultScheduler(this)
-      try Thread.ofVirtual().unstarted(task)
-      finally VirtualThread.setDefaultScheduler(previous)
-    }
+    def newThread(task: Runnable): Thread =
+      CustomScheduler.unstarted(this)(task.run())
 
     def shutdown(): Unit = {
       pool.shutdownNow()

@@ -45,16 +45,6 @@ object VirtualThreadBlockingExternTest {
 class VirtualThreadBlockingExternTest {
   import VirtualThreadBlockingExternTest._
 
-  private def withScheduler[T](scheduler: VirtualThreadScheduler)(
-      body: => T
-  ): T = {
-    val previous = VirtualThread.defaultScheduler
-    try {
-      VirtualThread.setDefaultScheduler(scheduler)
-      body
-    } finally VirtualThread.setDefaultScheduler(previous)
-  }
-
   @Test def blockingExternsCompensateCarrier(): Unit = if (!isWindows) {
     val compensated = new AtomicInteger()
     val scheduler = new NoDelayScheduler {
@@ -65,14 +55,12 @@ class VirtualThreadBlockingExternTest {
       }
     }
     var afterSelect, afterOpen = -1
-    val vt = withScheduler(scheduler) {
-      Thread.ofVirtual().unstarted { () =>
-        sleepInSelect(10)
-        afterSelect = compensated.get()
-        val fd = fcntl.open(c"/dev/null", fcntl.O_RDONLY)
-        afterOpen = compensated.get()
-        unistd.close(fd)
-      }
+    val vt = CustomScheduler.unstarted(scheduler) {
+      sleepInSelect(10)
+      afterSelect = compensated.get()
+      val fd = fcntl.open(c"/dev/null", fcntl.O_RDONLY)
+      afterOpen = compensated.get()
+      unistd.close(fd)
     }
     vt.start()
     vt.join(10000)
@@ -108,9 +96,7 @@ class VirtualThreadBlockingExternTest {
         false
       }
     }
-    val vt = withScheduler(scheduler) {
-      Thread.ofVirtual().unstarted(() => sleepInSelect(10))
-    }
+    val vt = CustomScheduler.unstarted(scheduler)(sleepInSelect(10))
     vt.start()
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
     while (vt.getState() != Thread.State.BLOCKED &&
@@ -208,12 +194,9 @@ class VirtualThreadBlockingExternTest {
     }
 
     try {
-      val (blocker, runner) = withScheduler(scheduler) {
-        val blocker =
-          Thread.ofVirtual().unstarted(() => sleepInSelect(blockMillis))
-        val runner = Thread.ofVirtual().unstarted(() => other.countDown())
-        (blocker, runner)
-      }
+      val blocker =
+        CustomScheduler.unstarted(scheduler)(sleepInSelect(blockMillis))
+      val runner = CustomScheduler.unstarted(scheduler)(other.countDown())
       blocker.start()
       assertTrue(
         "blocker did not start",

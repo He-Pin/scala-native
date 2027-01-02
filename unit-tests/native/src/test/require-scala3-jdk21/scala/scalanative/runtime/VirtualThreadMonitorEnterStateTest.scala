@@ -12,7 +12,7 @@ import java.util.concurrent.{
 import org.junit.Assert._
 import org.junit.Test
 
-import org.scalanative.testsuite.runtime.NativeCallbackBlocking
+import org.scalanative.testsuite.runtime.NativeCallbackMonitorEnter
 
 import scala.scalanative.junit.utils.AssumesHelper
 import scala.scalanative.unsafe.{CSize, extern, name, testlib}
@@ -97,22 +97,14 @@ class VirtualThreadMonitorEnterStateTest {
       }
     }
 
-    val previous = VirtualThread.defaultScheduler
-    val vt =
-      try {
-        VirtualThread.setDefaultScheduler(scheduler)
-        Thread
-          .ofVirtual()
-          .unstarted(() => {
-            // Pinned by the callback: blocks its carrier to enter a monitor
-            testlib.exec0(NativeCallbackBlocking.callback)
-            ()
-          })
-      } finally VirtualThread.setDefaultScheduler(previous)
+    val vt = CustomScheduler.unstarted(scheduler) {
+      // Pinned by the callback: blocks its carrier to enter a monitor
+      testlib.exec0(NativeCallbackMonitorEnter.callback)
+      ()
+    }
 
     try {
-      NativeCallbackBlocking.reset(NativeCallbackBlocking.Mode.MonitorEnter)
-      try {
+      NativeCallbackMonitorEnter.monitor.synchronized {
         vt.start()
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(Timeout)
         while (enteredCompensation.get() == 0 && System.nanoTime() < deadline)
@@ -137,7 +129,7 @@ class VirtualThreadMonitorEnterStateTest {
           state = vt.getState()
         }
         assertEquals(Thread.State.BLOCKED, state)
-      } finally NativeCallbackBlocking.wake(vt)
+      }
     } finally {
       releaseGate.set(true)
       vt.join(TimeUnit.SECONDS.toMillis(Timeout))
@@ -186,37 +178,25 @@ class VirtualThreadMonitorEnterStateTest {
     val contenderAcquired = new AtomicBoolean(false)
     val helperRan = new AtomicBoolean(false)
 
-    val previous = VirtualThread.defaultScheduler
-    val (holder, contender, helper) =
-      try {
-        VirtualThread.setDefaultScheduler(scheduler)
-        val h1 = Thread
-          .ofVirtual()
-          .unstarted(() => {
-            lock.synchronized {
-              // Inflate to ObjectMonitor while holding ownership (exiting an
-              // uncontended monitor would immediately deflate it).
-              lock.wait(1)
-              holderReady.countDown()
-              assertTrue(releaseHolder.await(Timeout, TimeUnit.SECONDS))
-            }
-          })
-        val h2 = Thread
-          .ofVirtual()
-          .unstarted(() => {
-            contenderStarted.countDown()
-            lock.synchronized {
-              contenderAcquired.set(true)
-            }
-          })
-        val h3 = Thread
-          .ofVirtual()
-          .unstarted(() => {
-            helperRan.set(true)
-            releaseHolder.countDown()
-          })
-        (h1, h2, h3)
-      } finally VirtualThread.setDefaultScheduler(previous)
+    val holder = CustomScheduler.unstarted(scheduler) {
+      lock.synchronized {
+        // Inflate to ObjectMonitor while holding ownership (exiting an
+        // uncontended monitor would immediately deflate it).
+        lock.wait(1)
+        holderReady.countDown()
+        assertTrue(releaseHolder.await(Timeout, TimeUnit.SECONDS))
+      }
+    }
+    val contender = CustomScheduler.unstarted(scheduler) {
+      contenderStarted.countDown()
+      lock.synchronized {
+        contenderAcquired.set(true)
+      }
+    }
+    val helper = CustomScheduler.unstarted(scheduler) {
+      helperRan.set(true)
+      releaseHolder.countDown()
+    }
 
     try {
       holder.start()
@@ -309,23 +289,16 @@ class VirtualThreadMonitorEnterStateTest {
     val enteredOn = new AtomicReference[Thread]()
     val reenteredOn = new AtomicReference[Thread]()
 
-    val previous = VirtualThread.defaultScheduler
-    val vt =
-      try {
-        VirtualThread.setDefaultScheduler(scheduler)
-        Thread
-          .ofVirtual()
-          .unstarted(() => {
-            vtStarted.countDown()
-            lock.synchronized {
-              enteredOn.set(NativeThread.currentNativeThread.thread)
-              inWait.countDown()
-              lock.wait()
-              reenteredOn.set(NativeThread.currentNativeThread.thread)
-            }
-            completed.set(true)
-          })
-      } finally VirtualThread.setDefaultScheduler(previous)
+    val vt = CustomScheduler.unstarted(scheduler) {
+      vtStarted.countDown()
+      lock.synchronized {
+        enteredOn.set(NativeThread.currentNativeThread.thread)
+        inWait.countDown()
+        lock.wait()
+        reenteredOn.set(NativeThread.currentNativeThread.thread)
+      }
+      completed.set(true)
+    }
 
     try {
       lock.synchronized {
@@ -447,19 +420,12 @@ class VirtualThreadMonitorEnterStateTest {
     holder.start()
     assertTrue(holderInflated.await(Timeout, TimeUnit.SECONDS))
 
-    val previous = VirtualThread.defaultScheduler
-    val vt =
-      try {
-        VirtualThread.setDefaultScheduler(scheduler)
-        Thread
-          .ofVirtual()
-          .unstarted(() => {
-            vtStarted.countDown()
-            lock.synchronized {
-              starvingVtAcquired.set(true)
-            }
-          })
-      } finally VirtualThread.setDefaultScheduler(previous)
+    val vt = CustomScheduler.unstarted(scheduler) {
+      vtStarted.countDown()
+      lock.synchronized {
+        starvingVtAcquired.set(true)
+      }
+    }
 
     try {
       vt.start()
@@ -558,39 +524,32 @@ class VirtualThreadMonitorEnterStateTest {
     val completed = new AtomicBoolean(false)
     val failure = new AtomicReference[java.lang.Throwable]()
 
-    val previous = VirtualThread.defaultScheduler
-    val vt =
+    val vt = CustomScheduler.unstarted(scheduler) {
       try {
-        VirtualThread.setDefaultScheduler(scheduler)
-        Thread
-          .ofVirtual()
-          .unstarted(() => {
-            try {
-              lock.synchronized {
-                firstWaitEntered.countDown()
-                try lock.wait()
-                catch { case _: InterruptedException => () }
-                firstWaitInterrupted.countDown()
+        lock.synchronized {
+          firstWaitEntered.countDown()
+          try lock.wait()
+          catch { case _: InterruptedException => () }
+          firstWaitInterrupted.countDown()
 
-                // Three threads interrupt this one from now on. They contend for
-                // its interruptLock, which mostly inflates it, with each other and
-                // with the callback in which wait() suspends.
-                var i = 0
-                while (i < rounds) {
-                  Thread.interrupted()
-                  try lock.wait(2)
-                  catch { case _: InterruptedException => () }
-                  i += 1
-                }
-              }
-              completed.set(true)
-            } catch {
-              case t: java.lang.Throwable =>
-                failure.compareAndSet(null, t)
-                ()
-            }
-          })
-      } finally VirtualThread.setDefaultScheduler(previous)
+          // Three threads interrupt this one from now on. They contend for
+          // its interruptLock, which mostly inflates it, with each other and
+          // with the callback in which wait() suspends.
+          var i = 0
+          while (i < rounds) {
+            Thread.interrupted()
+            try lock.wait(2)
+            catch { case _: InterruptedException => () }
+            i += 1
+          }
+        }
+        completed.set(true)
+      } catch {
+        case t: java.lang.Throwable =>
+          failure.compareAndSet(null, t)
+          ()
+      }
+    }
 
     val stopInterruptors = new AtomicBoolean(false)
     val interruptors = (0 until 3).map { idx =>
@@ -673,19 +632,12 @@ class VirtualThreadMonitorEnterStateTest {
     val vtStarted = new CountDownLatch(1)
     val entrantAcquired = new AtomicBoolean(false)
 
-    val previous = VirtualThread.defaultScheduler
-    val vt =
-      try {
-        VirtualThread.setDefaultScheduler(scheduler)
-        Thread
-          .ofVirtual()
-          .unstarted(() => {
-            vtStarted.countDown()
-            lock.synchronized {
-              entrantAcquired.set(true)
-            }
-          })
-      } finally VirtualThread.setDefaultScheduler(previous)
+    val vt = CustomScheduler.unstarted(scheduler) {
+      vtStarted.countDown()
+      lock.synchronized {
+        entrantAcquired.set(true)
+      }
+    }
 
     try {
       lock.synchronized {
@@ -779,47 +731,34 @@ class VirtualThreadMonitorEnterStateTest {
 
     val brokenStarted = new CountDownLatch(1)
 
-    val previous = VirtualThread.defaultScheduler
-    val vtWaiter =
+    val vtWaiter = CustomScheduler.unstarted(healthyScheduler) {
       try {
-        VirtualThread.setDefaultScheduler(healthyScheduler)
-        Thread
-          .ofVirtual()
-          .unstarted(() => {
-            try {
-              // Pre-arm LockSupport permit: the fallback wake-up from
-              // Object.wait() must not consume it.
-              LockSupport.unpark(Thread.currentThread())
-              lock.synchronized {
-                waiterEnteredWait.countDown()
-                lock.wait()
-                // Before leaving: that wakes vtBroken, which may give this
-                // thread another permit
-                val start = System.nanoTime()
-                LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(5))
-                val elapsedMs =
-                  TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
-                waiterPermitPreserved.set(elapsedMs < 1000L)
-              }
-              waiterCompleted.set(true)
-            } catch {
-              case t: java.lang.Throwable =>
-                waiterFailure.compareAndSet(null, t)
-                ()
-            }
-          })
-      } finally VirtualThread.setDefaultScheduler(previous)
+        // Pre-arm LockSupport permit: the fallback wake-up from
+        // Object.wait() must not consume it.
+        LockSupport.unpark(Thread.currentThread())
+        lock.synchronized {
+          waiterEnteredWait.countDown()
+          lock.wait()
+          // Before leaving: that wakes vtBroken, which may give this
+          // thread another permit
+          val start = System.nanoTime()
+          LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(5))
+          val elapsedMs =
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+          waiterPermitPreserved.set(elapsedMs < 1000L)
+        }
+        waiterCompleted.set(true)
+      } catch {
+        case t: java.lang.Throwable =>
+          waiterFailure.compareAndSet(null, t)
+          ()
+      }
+    }
 
-    val vtBroken =
-      try {
-        VirtualThread.setDefaultScheduler(brokenScheduler)
-        Thread
-          .ofVirtual()
-          .unstarted(() => {
-            brokenStarted.countDown()
-            lock.synchronized {}
-          })
-      } finally VirtualThread.setDefaultScheduler(previous)
+    val vtBroken = CustomScheduler.unstarted(brokenScheduler) {
+      brokenStarted.countDown()
+      lock.synchronized {}
+    }
 
     try {
       vtWaiter.start()
@@ -951,51 +890,39 @@ class VirtualThreadMonitorEnterStateTest {
     holder.start()
     assertTrue(holderReady.await(Timeout, TimeUnit.SECONDS))
 
-    val previous = VirtualThread.defaultScheduler
-    val (vtA, vtB, vtC) =
+    val vtA = CustomScheduler.unstarted(scheduler) {
+      aStarted.countDown()
+      lock.synchronized {
+        aAcquired.set(true)
+        aEnteredMonitor.countDown()
+        assertTrue(releaseA.await(Timeout, TimeUnit.SECONDS))
+      }
+    }
+    val vtB = CustomScheduler.unstarted(scheduler) {
       try {
-        VirtualThread.setDefaultScheduler(scheduler)
-        val a = Thread
-          .ofVirtual()
-          .unstarted(() => {
-            aStarted.countDown()
-            lock.synchronized {
-              aAcquired.set(true)
-              aEnteredMonitor.countDown()
-              assertTrue(releaseA.await(Timeout, TimeUnit.SECONDS))
-            }
-          })
-        val b = Thread
-          .ofVirtual()
-          .unstarted(() => {
-            try {
-              // Pin vtB via managed-callback scope depth so contended
-              // ObjectMonitor.awaitLock takes the pinned carrier park path and
-              // invokes beginCarrierCompensatedBlock on pure Scala frames.
-              val scope = ManagedScopeTestHelper.enterManagedAutomatic()
-              try {
-                targetCarrier.set(NativeThread.currentNativeThread.thread)
-                lock.synchronized {}
-              } finally {
-                targetCarrier.set(null)
-                ManagedScopeTestHelper.leaveManaged(scope)
-              }
-            } catch {
-              case ex: IllegalStateException
-                  if ex.getMessage() == "injected carrier compensation abort" =>
-                bCaughtExpected.set(true)
-            }
-          })
-        val c = Thread
-          .ofVirtual()
-          .unstarted(() => {
-            cStarted.countDown()
-            lock.synchronized {
-              cAcquired.set(true)
-            }
-          })
-        (a, b, c)
-      } finally VirtualThread.setDefaultScheduler(previous)
+        // Pin vtB via managed-callback scope depth so contended
+        // ObjectMonitor.awaitLock takes the pinned carrier park path and
+        // invokes beginCarrierCompensatedBlock on pure Scala frames.
+        val scope = ManagedScopeTestHelper.enterManagedAutomatic()
+        try {
+          targetCarrier.set(NativeThread.currentNativeThread.thread)
+          lock.synchronized {}
+        } finally {
+          targetCarrier.set(null)
+          ManagedScopeTestHelper.leaveManaged(scope)
+        }
+      } catch {
+        case ex: IllegalStateException
+            if ex.getMessage() == "injected carrier compensation abort" =>
+          bCaughtExpected.set(true)
+      }
+    }
+    val vtC = CustomScheduler.unstarted(scheduler) {
+      cStarted.countDown()
+      lock.synchronized {
+        cAcquired.set(true)
+      }
+    }
 
     try {
       // 1. Queue A at tail.

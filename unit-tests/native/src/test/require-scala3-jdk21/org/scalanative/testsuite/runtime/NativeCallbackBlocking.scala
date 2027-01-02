@@ -80,3 +80,16 @@ object NativeCallbackBlocking {
     1
   }
 }
+
+/** Enters `monitor` inside a native callback. Apart from
+ *  `NativeCallbackBlocking`, whose state is used by tests running at the same
+ *  time.
+ */
+object NativeCallbackMonitorEnter {
+  val monitor = new Object
+
+  val callback: CFuncPtr0[Int] = () => {
+    monitor.synchronized(())
+    1
+  }
+}

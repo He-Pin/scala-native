@@ -10,7 +10,7 @@ import org.junit.{BeforeClass, Test}
 import scala.scalanative.junit.utils.AssumesHelper
 import scala.scalanative.meta.LinktimeInfo.isMultiShotContinuationsSupported
 import scala.scalanative.runtime.{
-  Continuations, VirtualThread, VirtualThreadScheduler
+  Continuations, CustomScheduler, VirtualThreadScheduler
 }
 
 /** A virtual thread that waits for a lightweight lock leaves its carrier: the
@@ -201,12 +201,7 @@ object VirtualThreadLightweightLockContentionTest {
       throw new UnsupportedOperationException()
 
     def start(body: => Unit): Thread = {
-      val previous = VirtualThread.defaultScheduler
-      val thread =
-        try {
-          VirtualThread.setDefaultScheduler(this)
-          Thread.ofVirtual().unstarted(() => body)
-        } finally VirtualThread.setDefaultScheduler(previous)
+      val thread = CustomScheduler.unstarted(this)(body)
       thread.start()
       thread
     }

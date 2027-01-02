@@ -1,0 +1,40 @@
+package scala.scalanative.runtime
+
+import java.io.Closeable
+import java.nio.ByteBuffer
+import java.nio.channels.Pipe
+
+import org.junit.{BeforeClass, Test}
+
+import scala.scalanative.junit.utils.AssumesHelper
+
+/* Virtual threads blocked reading pipes park on fd readiness, so thousands
+ * of them leave the scheduler responsive.
+ */
+object PipeParkingTest {
+  @BeforeClass def checkRuntime(): Unit = {
+    AssumesHelper.assumeSupportsVirtualThreads()
+  }
+
+  // Stands in for a server: each connect opens a pipe, accept takes its source.
+  private final class Pipes extends Closeable {
+    var last: Pipe = _
+    def close(): Unit = ()
+  }
+}
+
+class PipeParkingTest extends ReadersParkFixture {
+  import PipeParkingTest._
+
+  @Test def virtualPipeReadersDoNotPinCarriers(): Unit =
+    checkReadersPark[Pipes, Closeable](
+      listen = _ => new Pipes,
+      connect = s => { s.last = Pipe.open(); s.last.sink() },
+      accept = _.last.source(),
+      readsOne = c =>
+        c.asInstanceOf[Pipe.SourceChannel].read(ByteBuffer.allocate(1)) == 1,
+      writeOne = c =>
+        c.asInstanceOf[Pipe.SinkChannel]
+          .write(ByteBuffer.wrap(scala.Array[Byte](1)))
+    )
+}
