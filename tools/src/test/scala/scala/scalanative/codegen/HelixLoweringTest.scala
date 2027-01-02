@@ -13619,6 +13619,9 @@ class HelixLoweringTest extends CodeGenSpec {
           |        LockSupport.parkNanos(1L)
           |      }
           |    }
+          |    acc
+          |  }
+          |
           |  lazy val otherLazy: Int = {
           |    val cur = seed.a
           |    if (cur != null) 7 else 3
@@ -14292,6 +14295,679 @@ class HelixLoweringTest extends CodeGenSpec {
           "User loop header syncing on `self`'s ordinary @volatile field with LazyVals in its body must stay hot",
           volSelfHot.exists(_.id == b3UserHdr) && volSelfHot.exists(
             _.id == b3UserBody
+          )
+        )
+
+        // (e) Post-`Lower` + post-`HelixLowering` Scala 3 reference-type
+        //     `$lzyINIT1` regression: `Op.Field` has been lowered to `Op.Elem`,
+        //     `Op.Load(Ref, Acquire)` to `scalanative_GC_helix_atomic_load_ref`,
+        //     and `Op.CmpXchg(Ref, ...)` to `scalanative_GC_helix_atomic_cas_ref`
+        //     with a `Stackalloc` expected slot. The outer retry loop MUST be
+        //     stripped (0 hot blocks) so cold + optsize stay enabled.
+        val eEntry = fresh()
+        val eRetry = fresh()
+        val eDone = fresh()
+        val eSelf = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val eSlot = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val eEval = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val eExpSlot = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val eCur = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val eIsEval = nir.Val.Local(fresh(), nir.Type.Bool)
+        val eCasOk = nir.Val.Local(fresh(), nir.Type.Bool)
+        val eLoweredObjCasInsts = Seq(
+          nir.Inst.Label(eEntry, Seq(eSelf)),
+          nir.Inst.Let(
+            eEval.id,
+            nir.Op.Module(
+              nir.Global.Top("scala.runtime.LazyVals$Evaluating$")
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            eSlot.id,
+            nir.Op.Elem(
+              nir.Type.Ptr,
+              eSelf,
+              Seq(nir.Val.Int(0), nir.Val.Int(1))
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            eExpSlot.id,
+            nir.Op.Stackalloc(nir.Type.Ptr, nir.Val.Int(1)),
+            nir.Next.None
+          ),
+          nir.Inst.Jump(nir.Next.Label(eRetry, Nil)),
+          nir.Inst.Label(eRetry, Nil),
+          nir.Inst.Let(
+            eCur.id,
+            nir.Op.Call(
+              HelixBarriers.GCHelixAtomicLoadRefSig,
+              HelixBarriers.GCHelixAtomicLoadRef,
+              Seq(eSlot, nir.Val.Int(2))
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fresh(),
+            nir.Op.Store(nir.Type.Ptr, eExpSlot, eEval),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            eCasOk.id,
+            nir.Op.Call(
+              HelixBarriers.GCHelixAtomicCasRefSig,
+              HelixBarriers.GCHelixAtomicCasRef,
+              Seq(
+                eSlot,
+                eExpSlot,
+                eEval,
+                nir.Val.Int(4),
+                nir.Val.Int(2),
+                nir.Val.False
+              )
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            eIsEval.id,
+            nir.Op.Comp(nir.Comp.Ieq, nir.Type.Ptr, eCur, eEval),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            eIsEval,
+            nir.Next.Label(eRetry, Nil),
+            nir.Next.Label(eDone, Nil)
+          ),
+          nir.Inst.Label(eDone, Nil),
+          nir.Inst.Ret(eCur)
+        )
+        val eLoweredDefn = nir.Defn.Define(
+          nir.Attrs.None,
+          lzyName,
+          nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr),
+          eLoweredObjCasInsts
+        )
+        val eLoweredHot = AllocationFastPath.computeHotLoopBlocks(
+          eLoweredDefn,
+          nir.ControlFlow.Graph(eLoweredObjCasInsts)
+        )
+        assertEquals(
+          "Post-Lower + post-HelixLowering Scala 3 reference-type `$lzyINIT1` retry loop must be stripped",
+          0,
+          eLoweredHot.size
+        )
+
+        // (f) Post-Lower + post-HelixLowering compressed-ref Scala 3.9.0
+        //     `$lzyINIT1` pattern: header and body emit SEPARATE `Op.Elem`
+        //     instructions for the same lazy slot `[0, 3]`, decode goes through
+        //     branchless `xor`/`and` + `scalanative_GC_helix_pin_ref_reg_nonnull`
+        //     + merge block param, and `CmpXchg` encodes `Evaluating$.instance`
+        //     through `pin_ref_reg_nonnull`. Outer retry MUST be stripped while
+        //     a distinct `@volatile` field `[0, 2]` on `self` MUST stay hot.
+        val fEntry = fresh()
+        val fRetryTramp = fresh()
+        val fRetryHdr = fresh()
+        val fDecode = fresh()
+        val fMerge = fresh()
+        val fCasBlk = fresh()
+        val fUserHdr = fresh()
+        val fExit = fresh()
+        val fSelf = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val fSlotHdr = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val fRaw32 = nir.Val.Local(fresh(), nir.Type.Int)
+        val fIsZero = nir.Val.Local(fresh(), nir.Type.Bool)
+        val fZext = nir.Val.Local(fresh(), nir.Type.Long)
+        val fShl = nir.Val.Local(fresh(), nir.Type.Long)
+        val fAdd1 = nir.Val.Local(fresh(), nir.Type.Long)
+        val fAdd2 = nir.Val.Local(fresh(), nir.Type.Long)
+        val fXor1 = nir.Val.Local(fresh(), nir.Type.Long)
+        val fAnd1 = nir.Val.Local(fresh(), nir.Type.Long)
+        val fXor2 = nir.Val.Local(fresh(), nir.Type.Long)
+        val fPtr = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val fPinned = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val fMerged = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val fIsNull = nir.Val.Local(fresh(), nir.Type.Bool)
+        val fSlotCas = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val fEvalCast = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val fEvalPin = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val fEvalInt = nir.Val.Local(fresh(), nir.Type.Long)
+        val fEvalSub = nir.Val.Local(fresh(), nir.Type.Long)
+        val fEvalShr = nir.Val.Local(fresh(), nir.Type.Long)
+        val fEvalEnc = nir.Val.Local(fresh(), nir.Type.Int)
+        val fCasRes = nir.Val.Local(fresh(), nir.Type.Bool)
+        val fUserVolSlot = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val fUserVolVal = nir.Val.Local(fresh(), nir.Type.Int)
+        val fUserCond = nir.Val.Local(fresh(), nir.Type.Bool)
+        val fEvalGlobal = nir.Val.Global(
+          nir.Global.Member(
+            nir.Global.Top("scala.runtime.LazyVals$Evaluating$"),
+            nir.Sig.Generated("instance")
+          ),
+          nir.Type.Ptr
+        )
+        val fStructTy =
+          nir.Type.StructValue(
+            Seq(nir.Type.Long, nir.Type.Int, nir.Type.Int, nir.Type.Int)
+          )
+        val fInsts = Seq(
+          nir.Inst.Label(fEntry, Seq(fSelf)),
+          nir.Inst.Jump(nir.Next.Label(fRetryTramp, Nil)),
+          nir.Inst.Label(fRetryTramp, Nil),
+          nir.Inst.Jump(nir.Next.Label(fRetryHdr, Nil)),
+          nir.Inst.Label(fRetryHdr, Nil),
+          nir.Inst.Let(
+            fSlotHdr.id,
+            nir.Op.Elem(fStructTy, fSelf, Seq(nir.Val.Int(0), nir.Val.Int(3))),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fRaw32.id,
+            nir.Op.Load(nir.Type.Int, fSlotHdr, Some(nir.MemoryOrder.SeqCst)),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fIsZero.id,
+            nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, fRaw32, nir.Val.Int(0)),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            fIsZero,
+            nir.Next.Label(fMerge, Seq(nir.Val.Null)),
+            nir.Next.Label(fDecode, Nil)
+          ),
+          nir.Inst.Label(fDecode, Nil),
+          nir.Inst.Let(
+            fZext.id,
+            nir.Op.Conv(nir.Conv.Zext, nir.Type.Long, fRaw32),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fShl.id,
+            nir.Op.Bin(nir.Bin.Shl, nir.Type.Long, fZext, nir.Val.Long(3L)),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fAdd1.id,
+            nir.Op.Bin(nir.Bin.Iadd, nir.Type.Long, nir.Val.Long(4096L), fShl),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fAdd2.id,
+            nir.Op.Bin(nir.Bin.Iadd, nir.Type.Long, nir.Val.Long(8192L), fShl),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fXor1.id,
+            nir.Op.Bin(nir.Bin.Xor, nir.Type.Long, fAdd1, fAdd2),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fAnd1.id,
+            nir.Op.Bin(nir.Bin.And, nir.Type.Long, fXor1, nir.Val.Long(-1L)),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fXor2.id,
+            nir.Op.Bin(nir.Bin.Xor, nir.Type.Long, fAdd1, fAnd1),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fPtr.id,
+            nir.Op.Conv(nir.Conv.Inttoptr, nir.Type.Ptr, fXor2),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fPinned.id,
+            nir.Op.Call(
+              HelixBarriers.GCHelixPinRefRegSig,
+              HelixBarriers.GCHelixPinRefRegNonNull,
+              Seq(fPtr)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Jump(nir.Next.Label(fMerge, Seq(fPinned))),
+          nir.Inst.Label(fMerge, Seq(fMerged)),
+          nir.Inst.Let(
+            fIsNull.id,
+            nir.Op.Comp(nir.Comp.Ieq, nir.Type.Ptr, fMerged, nir.Val.Null),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            fIsNull,
+            nir.Next.Label(fCasBlk, Nil),
+            nir.Next.Label(fRetryTramp, Nil)
+          ),
+          nir.Inst.Label(fCasBlk, Nil),
+          nir.Inst.Let(
+            fSlotCas.id,
+            nir.Op.Elem(fStructTy, fSelf, Seq(nir.Val.Int(0), nir.Val.Int(3))),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fEvalCast.id,
+            nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, fEvalGlobal),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fEvalPin.id,
+            nir.Op.Call(
+              HelixBarriers.GCHelixPinRefRegSig,
+              HelixBarriers.GCHelixPinRefRegNonNull,
+              Seq(fEvalCast)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fEvalInt.id,
+            nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Long, fEvalPin),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fEvalSub.id,
+            nir.Op
+              .Bin(nir.Bin.Isub, nir.Type.Long, fEvalInt, nir.Val.Long(8192L)),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fEvalShr.id,
+            nir.Op.Bin(nir.Bin.Lshr, nir.Type.Long, fEvalSub, nir.Val.Long(3L)),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fEvalEnc.id,
+            nir.Op.Conv(nir.Conv.Trunc, nir.Type.Int, fEvalShr),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fCasRes.id,
+            nir.Op.CmpXchg(
+              nir.Type.Int,
+              fSlotCas,
+              nir.Val.Int(0),
+              fEvalEnc,
+              weak = false,
+              nir.Val.Int(nir.MemoryOrder.Value.AcqRel),
+              nir.Val.Int(nir.MemoryOrder.Value.Acquire)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            fCasRes,
+            nir.Next.Label(fUserHdr, Nil),
+            nir.Next.Label(fRetryTramp, Nil)
+          ),
+          nir.Inst.Label(fUserHdr, Nil),
+          nir.Inst.Let(
+            fUserVolSlot.id,
+            nir.Op.Elem(fStructTy, fSelf, Seq(nir.Val.Int(0), nir.Val.Int(2))),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fUserVolVal.id,
+            nir.Op
+              .Load(nir.Type.Int, fUserVolSlot, Some(nir.MemoryOrder.Acquire)),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            fUserCond.id,
+            nir.Op
+              .Comp(nir.Comp.Sgt, nir.Type.Int, fUserVolVal, nir.Val.Int(0)),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            fUserCond,
+            nir.Next.Label(fUserHdr, Nil),
+            nir.Next.Label(fExit, Nil)
+          ),
+          nir.Inst.Label(fExit, Nil),
+          nir.Inst.Ret(fMerged)
+        )
+        val fDefn = nir.Defn.Define(
+          nir.Attrs.None,
+          lzyName,
+          nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr),
+          fInsts
+        )
+        val fHot = AllocationFastPath.computeHotLoopBlocks(
+          fDefn,
+          nir.ControlFlow.Graph(fInsts)
+        )
+        assertTrue(
+          "Split-Elem compressed-ref `$lzyINIT1` retry loop must be stripped while distinct `@volatile` field `[0, 2]` loop stays hot",
+          fHot.exists(_.id == fUserHdr) &&
+            !fHot.exists(_.id == fRetryTramp) &&
+            !fHot.exists(_.id == fRetryHdr)
+        )
+
+        // (g) Pre-`Lower` Scala 3.9.0 `Op.Fieldload` + `Op.Field` pattern
+        //     (used by `AllocationFastPath.ColdBlocks` before `Lower` turns
+        //     `Fieldload` into `Elem` + `Load`): retry header reads the lazy
+        //     slot via `Op.Fieldload(self, foo$lzy1)` and body CASes via
+        //     `Op.Field(self, foo$lzy1)` with `Evaluating$`. Retry loop MUST
+        //     be stripped so `LazyVals$Waiting` does not get inline TLAB fast
+        //     paths, while a distinct `@volatile` `Op.Fieldload(self, userVol)`
+        //     loop stays hot.
+        val gEntry = fresh()
+        val gRetryHdr = fresh()
+        val gCasBlk = fresh()
+        val gUserHdr = fresh()
+        val gExit = fresh()
+        val gSelf = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val gCur = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val gIsEval = nir.Val.Local(fresh(), nir.Type.Bool)
+        val gSlotPtr = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val gCasOk = nir.Val.Local(fresh(), nir.Type.Bool)
+        val gUserVal = nir.Val.Local(fresh(), nir.Type.Int)
+        val gUserCond = nir.Val.Local(fresh(), nir.Type.Bool)
+        val gLazyField = nir.Global.Member(
+          nir.Global.Top("SyntheticLazy"),
+          nir.Sig.Field("foo$lzy1")
+        )
+        val gVolField = nir.Global.Member(
+          nir.Global.Top("SyntheticLazy"),
+          nir.Sig.Field("userVol")
+        )
+        val gInsts = Seq(
+          nir.Inst.Label(gEntry, Seq(gSelf)),
+          nir.Inst.Jump(nir.Next.Label(gRetryHdr, Nil)),
+          nir.Inst.Label(gRetryHdr, Nil),
+          nir.Inst.Let(
+            gCur.id,
+            nir.Op.Fieldload(nir.Type.Ptr, gSelf, gLazyField),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            gIsEval.id,
+            nir.Op.Comp(nir.Comp.Ieq, nir.Type.Ptr, gCur, fEvalGlobal),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            gIsEval,
+            nir.Next.Label(gRetryHdr, Nil),
+            nir.Next.Label(gCasBlk, Nil)
+          ),
+          nir.Inst.Label(gCasBlk, Nil),
+          nir.Inst.Let(
+            gSlotPtr.id,
+            nir.Op.Field(gSelf, gLazyField),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            gCasOk.id,
+            nir.Op.CmpXchg(
+              nir.Type.Ptr,
+              gSlotPtr,
+              nir.Val.Null,
+              fEvalGlobal,
+              weak = false,
+              nir.Val.Int(nir.MemoryOrder.Value.AcqRel),
+              nir.Val.Int(nir.MemoryOrder.Value.Acquire)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            gCasOk,
+            nir.Next.Label(gUserHdr, Nil),
+            nir.Next.Label(gRetryHdr, Nil)
+          ),
+          nir.Inst.Label(gUserHdr, Nil),
+          nir.Inst.Let(
+            gUserVal.id,
+            nir.Op.Fieldload(nir.Type.Int, gSelf, gVolField),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            gUserCond.id,
+            nir.Op.Comp(nir.Comp.Sgt, nir.Type.Int, gUserVal, nir.Val.Int(0)),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            gUserCond,
+            nir.Next.Label(gUserHdr, Nil),
+            nir.Next.Label(gExit, Nil)
+          ),
+          nir.Inst.Label(gExit, Nil),
+          nir.Inst.Ret(gCur)
+        )
+        val gDefn = nir.Defn.Define(
+          nir.Attrs.None,
+          lzyName,
+          nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr),
+          gInsts
+        )
+        val gHot = AllocationFastPath.computeHotLoopBlocks(
+          gDefn,
+          nir.ControlFlow.Graph(gInsts)
+        )
+        assertTrue(
+          "Pre-Lower `Op.Fieldload` `$lzyINIT1` retry loop must be stripped while distinct `@volatile` `Op.Fieldload` loop stays hot",
+          gHot.exists(_.id == gUserHdr) && !gHot.exists(_.id == gRetryHdr)
+        )
+
+        // (h) Sibling `$lzy` isolation (BOTH pre-`Lower` `Op.Fieldload`/`Op.Field`
+        //     and post-`Lower` `Op.Elem` offsets): inside `foo$lzyINIT1`, a nested
+        //     user loop whose header reads an inlined sibling `bar$lzy1` on `self`
+        //     (even with `bar`'s `objCAS(..., Evaluating$)` inlined inside the
+        //     user loop SCC) MUST stay hot while `foo$lzyINIT1`'s own outer retry
+        //     loop is stripped.
+        val hEntry = fresh()
+        val hRetryHdr = fresh()
+        val hCasBlk = fresh()
+        val hUserHdr = fresh()
+        val hExit = fresh()
+        val hSelf = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val hCur = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val hIsEval = nir.Val.Local(fresh(), nir.Type.Bool)
+        val hOwnSlot = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val hOwnCas = nir.Val.Local(fresh(), nir.Type.Bool)
+        val hSibCur = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val hSibSlot = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val hSibCas = nir.Val.Local(fresh(), nir.Type.Bool)
+        val hSibField = nir.Global.Member(
+          nir.Global.Top("SyntheticLazy"),
+          nir.Sig.Field("bar$lzy1")
+        )
+        val hPreInsts = Seq(
+          nir.Inst.Label(hEntry, Seq(hSelf)),
+          nir.Inst.Jump(nir.Next.Label(hRetryHdr, Nil)),
+          nir.Inst.Label(hRetryHdr, Nil),
+          nir.Inst.Let(
+            hCur.id,
+            nir.Op.Fieldload(nir.Type.Ptr, hSelf, gLazyField),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            hIsEval.id,
+            nir.Op.Comp(nir.Comp.Ieq, nir.Type.Ptr, hCur, fEvalGlobal),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            hIsEval,
+            nir.Next.Label(hRetryHdr, Nil),
+            nir.Next.Label(hCasBlk, Nil)
+          ),
+          nir.Inst.Label(hCasBlk, Nil),
+          nir.Inst.Let(
+            hOwnSlot.id,
+            nir.Op.Field(hSelf, gLazyField),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            hOwnCas.id,
+            nir.Op.CmpXchg(
+              nir.Type.Ptr,
+              hOwnSlot,
+              nir.Val.Null,
+              fEvalGlobal,
+              weak = false,
+              nir.Val.Int(nir.MemoryOrder.Value.AcqRel),
+              nir.Val.Int(nir.MemoryOrder.Value.Acquire)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            hOwnCas,
+            nir.Next.Label(hUserHdr, Nil),
+            nir.Next.Label(hRetryHdr, Nil)
+          ),
+          nir.Inst.Label(hUserHdr, Nil),
+          nir.Inst.Let(
+            hSibCur.id,
+            nir.Op.Fieldload(nir.Type.Ptr, hSelf, hSibField),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            hSibSlot.id,
+            nir.Op.Field(hSelf, hSibField),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            hSibCas.id,
+            nir.Op.CmpXchg(
+              nir.Type.Ptr,
+              hSibSlot,
+              nir.Val.Null,
+              fEvalGlobal,
+              weak = false,
+              nir.Val.Int(nir.MemoryOrder.Value.AcqRel),
+              nir.Val.Int(nir.MemoryOrder.Value.Acquire)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            hSibCas,
+            nir.Next.Label(hExit, Nil),
+            nir.Next.Label(hUserHdr, Nil)
+          ),
+          nir.Inst.Label(hExit, Nil),
+          nir.Inst.Ret(hSibCur)
+        )
+        val hPreDefn = nir.Defn.Define(
+          nir.Attrs.None,
+          lzyName,
+          nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr),
+          hPreInsts
+        )
+        val hPreHot = AllocationFastPath.computeHotLoopBlocks(
+          hPreDefn,
+          nir.ControlFlow.Graph(hPreInsts)
+        )
+        assertTrue(
+          "Pre-Lower sibling `bar$lzy1` inlined inside `foo$lzyINIT1`'s user loop must stay hot while `foo$lzy1` retry loop is stripped",
+          hPreHot.exists(_.id == hUserHdr) && !hPreHot.exists(_.id == hRetryHdr)
+        )
+
+        // Post-Lower variant with distinct `Op.Elem` offsets `[0, 3]` (own) vs `[0, 2]` (sibling)
+        val h2Entry = fresh()
+        val h2RetryHdr = fresh()
+        val h2CasBlk = fresh()
+        val h2UserHdr = fresh()
+        val h2Exit = fresh()
+        val h2Self = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val h2OwnHdrSlot = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val h2OwnCasSlot = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val h2Cur = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val h2IsEval = nir.Val.Local(fresh(), nir.Type.Bool)
+        val h2OwnCas = nir.Val.Local(fresh(), nir.Type.Bool)
+        val h2SibSlot = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val h2SibCur = nir.Val.Local(fresh(), nir.Type.Ptr)
+        val h2SibCas = nir.Val.Local(fresh(), nir.Type.Bool)
+        val h2PostInsts = Seq(
+          nir.Inst.Label(h2Entry, Seq(h2Self)),
+          nir.Inst.Jump(nir.Next.Label(h2RetryHdr, Nil)),
+          nir.Inst.Label(h2RetryHdr, Nil),
+          nir.Inst.Let(
+            h2OwnHdrSlot.id,
+            nir.Op.Elem(fStructTy, h2Self, Seq(nir.Val.Int(0), nir.Val.Int(3))),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            h2Cur.id,
+            nir.Op
+              .Load(nir.Type.Ptr, h2OwnHdrSlot, Some(nir.MemoryOrder.SeqCst)),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            h2IsEval.id,
+            nir.Op.Comp(nir.Comp.Ieq, nir.Type.Ptr, h2Cur, fEvalGlobal),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            h2IsEval,
+            nir.Next.Label(h2RetryHdr, Nil),
+            nir.Next.Label(h2CasBlk, Nil)
+          ),
+          nir.Inst.Label(h2CasBlk, Nil),
+          nir.Inst.Let(
+            h2OwnCasSlot.id,
+            nir.Op.Elem(fStructTy, h2Self, Seq(nir.Val.Int(0), nir.Val.Int(3))),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            h2OwnCas.id,
+            nir.Op.CmpXchg(
+              nir.Type.Ptr,
+              h2OwnCasSlot,
+              nir.Val.Null,
+              fEvalGlobal,
+              weak = false,
+              nir.Val.Int(nir.MemoryOrder.Value.AcqRel),
+              nir.Val.Int(nir.MemoryOrder.Value.Acquire)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            h2OwnCas,
+            nir.Next.Label(h2UserHdr, Nil),
+            nir.Next.Label(h2RetryHdr, Nil)
+          ),
+          nir.Inst.Label(h2UserHdr, Nil),
+          nir.Inst.Let(
+            h2SibSlot.id,
+            nir.Op.Elem(fStructTy, h2Self, Seq(nir.Val.Int(0), nir.Val.Int(2))),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            h2SibCur.id,
+            nir.Op.Load(nir.Type.Ptr, h2SibSlot, Some(nir.MemoryOrder.SeqCst)),
+            nir.Next.None
+          ),
+          nir.Inst.Let(
+            h2SibCas.id,
+            nir.Op.CmpXchg(
+              nir.Type.Ptr,
+              h2SibSlot,
+              nir.Val.Null,
+              fEvalGlobal,
+              weak = false,
+              nir.Val.Int(nir.MemoryOrder.Value.AcqRel),
+              nir.Val.Int(nir.MemoryOrder.Value.Acquire)
+            ),
+            nir.Next.None
+          ),
+          nir.Inst.If(
+            h2SibCas,
+            nir.Next.Label(h2Exit, Nil),
+            nir.Next.Label(h2UserHdr, Nil)
+          ),
+          nir.Inst.Label(h2Exit, Nil),
+          nir.Inst.Ret(h2SibCur)
+        )
+        val h2PostDefn = nir.Defn.Define(
+          nir.Attrs.None,
+          lzyName,
+          nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr),
+          h2PostInsts
+        )
+        val h2PostHot = AllocationFastPath.computeHotLoopBlocks(
+          h2PostDefn,
+          nir.ControlFlow.Graph(h2PostInsts)
+        )
+        assertTrue(
+          "Post-Lower inlined sibling slot `[0, 2]` inside `foo$lzyINIT1`'s user loop must stay hot after own `[0, 3]` outer retry loop is stripped",
+          h2PostHot.exists(_.id == h2UserHdr) && !h2PostHot.exists(
+            _.id == h2RetryHdr
           )
         )
       }
