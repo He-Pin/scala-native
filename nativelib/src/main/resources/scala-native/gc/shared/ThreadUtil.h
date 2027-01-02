@@ -2,6 +2,7 @@
 #define COMMIX_THREAD_UTIL_H
 
 #include "shared/GCTypes.h"
+#include "signalMask.h"
 #include <stdbool.h>
 
 #ifdef _WIN32
@@ -38,7 +39,6 @@ typedef DWORD thread_id;
 typedef HANDLE mutex_t;
 typedef HANDLE semaphore_t;
 typedef SRWLOCK rwlock_t;
-typedef int pid_t;
 #else
 typedef pthread_t thread_t;
 typedef pthread_t thread_id;
@@ -47,19 +47,27 @@ typedef pthread_rwlock_t rwlock_t;
 typedef sem_t *semaphore_t;
 #endif
 
+// For threads of the runtime itself: signals are blocked in them
 bool thread_create(thread_t *ref, routine_fn routine, void *data);
+#ifndef _WIN32
+typedef int (*pthread_create_fn)(pthread_t *, const pthread_attr_t *,
+                                 routine_fn, void *);
+// Calls `create` for a thread that starts with signals blocked. Stores the mask
+// of the caller in `creatorMask`, unless NULL; the new thread may free it.
+int thread_createSignalsBlocked(pthread_create_fn create, pthread_t *thread,
+                                const pthread_attr_t *attr, routine_fn routine,
+                                void *data, signal_mask_t *creatorMask);
+#endif
 thread_id thread_getid();
 bool thread_equals(thread_id l, thread_id r);
 void thread_yield();
-
-pid_t process_getid();
 
 bool mutex_init(mutex_t *ref);
 bool mutex_lock(mutex_t *ref);
 bool mutex_tryLock(mutex_t *ref);
 bool mutex_unlock(mutex_t *ref);
 
-bool semaphore_open(semaphore_t *ref, char *name, unsigned int initValue);
+bool semaphore_init(semaphore_t *ref, unsigned int initValue);
 bool semaphore_wait(semaphore_t ref);
 bool semaphore_unlock(semaphore_t ref);
 
