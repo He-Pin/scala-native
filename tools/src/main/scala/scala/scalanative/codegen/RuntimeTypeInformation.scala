@@ -263,7 +263,8 @@ private[scalanative] object RuntimeTypeInformation {
         val hasConservative =
           fieldLayout != null && fieldLayout.hasConservativeFields
         val conservativeFastFlags =
-          if (!hasConservative) 0
+          if (!hasConservative || referenceKind != 0 ||
+              cls.name == SuspendedStacks) 0
           else {
             val headerBytes =
               MemoryLayout.sizeOf(meta.layouts.ObjectHeader.layout).toInt
@@ -273,9 +274,10 @@ private[scalanative] object RuntimeTypeInformation {
             val allRawPtrFinal =
               rawPtrOffsets.nonEmpty &&
                 rawPtrFields.size == rawPtrOffsets.size &&
-                rawPtrFields.forall(_.attrs.isFinal)
+                rawPtrFields.forall(f => f.attrs.isFinal && !f.attrs.isVolatile)
             val singleRawPtrAt0 =
               fieldLayout.strongRefFieldOffsets.isEmpty &&
+                rawPtrFields.size == 1 &&
                 rawPtrOffsets == Seq(headerBytes)
             flag(allRawPtrFinal, ImmutableRawPtrFields) |
               flag(singleRawPtrAt0, SingleRawPtrAt0)
