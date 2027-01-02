@@ -7014,3 +7014,106 @@ test_wave1_old_leaf_pin_dirty_forkjoin_chase_lev_and_array_slices(void) {
 #endif
     );
 }
+
+// =============================================================================
+// Roots of so many threads that a worker takes several at a time
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+#define MANY_THREADS 130
+
+// A weak reference to the object on the stack of each thread
+static _Atomic(uintptr_t) manyThreadsWeak[MANY_THREADS];
+
+typedef struct ManyThreadsArg {
+    uint64_t id;
+    _Atomic(uintptr_t) *weak;
+    atomic_int *ready;
+    atomic_int *round;
+    atomic_int *checked;
+} ManyThreadsArg;
+
+NOINLINE static ThreadRoutineReturnType manyThreadsWorker(void *raw) {
+    const ManyThreadsArg *const arg = (const ManyThreadsArg *)raw;
+    TestNode *volatile head = allocNode(arg->id);
+    helixStoreRef(&head->next, allocNode(arg->id + 1U));
+    TestWeakRef *const weak = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    helixRawStoreField(&weak->referent, head);
+    helixStoreRef(arg->weak, weak);
+    atomic_fetch_add_explicit(arg->ready, 1, memory_order_release);
+    int seen = 0;
+    while (seen >= 0) {
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        int round;
+        while ((round = atomic_load_explicit(arg->round,
+                                             memory_order_acquire)) == seen) {
+            usleep(500);
+        }
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+        seen = round;
+        verifyNode(head, arg->id);
+        verifyNode((const TestNode *)helixLoadRef(&head->next), arg->id + 1U);
+        atomic_fetch_add_explicit(arg->checked, 1, memory_order_release);
+    }
+    return (ThreadRoutineReturnType)0;
+}
+#endif
+
+NOINLINE void test_roots_of_many_threads(void) {
+    printf("[Test] Roots of many threads...\n");
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    static pthread_t threads[MANY_THREADS];
+    static ManyThreadsArg args[MANY_THREADS];
+    atomic_int ready = 0;
+    atomic_int round = 0;
+    atomic_int checked = 0;
+    scalanative_GC_add_roots(manyThreadsWeak, manyThreadsWeak + MANY_THREADS);
+    for (int i = 0; i < MANY_THREADS; i++) {
+        args[i] =
+            (ManyThreadsArg){940000ULL + 2ULL * (uint64_t)i,
+                             &manyThreadsWeak[i], &ready, &round, &checked};
+        assert(scalanative_GC_pthread_create(&threads[i], NULL,
+                                             manyThreadsWorker, &args[i]) == 0);
+    }
+    while (atomic_load_explicit(&ready, memory_order_acquire) < MANY_THREADS) {
+        scalanative_GC_yield();
+        usleep(500);
+    }
+    for (int gc = 1; gc <= 5; gc++) {
+        if (gc <= 3) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        } else {
+            HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        }
+        for (int i = 0; i < MANY_THREADS; i++) {
+            TestWeakRef *const weak =
+                (TestWeakRef *)helixLoadRef(&manyThreadsWeak[i]);
+            assert(helixLoadRef(&weak->referent) != NULL);
+        }
+        // Takes the place of what was freed
+        for (uint64_t i = 0; i < 20000U; i++) {
+            (void)allocNode(i);
+        }
+        atomic_store_explicit(&checked, 0, memory_order_relaxed);
+        atomic_store_explicit(&round, gc == 5 ? -1 : gc, memory_order_release);
+        while (atomic_load_explicit(&checked, memory_order_acquire) <
+               MANY_THREADS) {
+            scalanative_GC_yield();
+            usleep(500);
+        }
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    for (int i = 0; i < MANY_THREADS; i++) {
+        pthread_join(threads[i], NULL);
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    for (int i = 0; i < MANY_THREADS; i++) {
+        helixStoreRef(&manyThreadsWeak[i], NULL);
+    }
+    scalanative_GC_remove_roots(manyThreadsWeak,
+                                manyThreadsWeak + MANY_THREADS);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+#endif
+    printf("  PASS\n");
+}

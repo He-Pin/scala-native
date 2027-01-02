@@ -1631,6 +1631,71 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
         g_rootsBD.regsTlsNs += (Time_current_nanos() - tReg0);
 }
 
+static inline void helixPrefetch(const void *at) {
+    __builtin_prefetch(at, 0, 3);
+}
+
+static inline void helixPrefetchStackState(const MutatorThread *thread) {
+    helixPrefetch(&thread->threadInfo);
+    helixPrefetch((const void *)&thread->stackTop);
+    helixPrefetch((const void *)&thread->gcEntryStackTop);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    helixPrefetch((const void *)&thread->managedEntrySlot);
+    helixPrefetch((const void *)&thread->unmanagedEntrySlot);
+#if defined(HELIX_WM_SUPPORTED)
+    if (HelixWm_IsEnabled()) {
+        helixPrefetch((const void *)&thread->wmLock);
+        helixPrefetch(&thread->wmLimit);
+        helixPrefetch(&thread->wmSpecialCount);
+    }
+#endif
+#endif
+}
+
+uint32_t HelixRoots_NextThreads(MutatorThread **next, MutatorThread **batch) {
+    uint32_t count = 0U;
+    for (; *next != NULL && count < HELIX_THREAD_BATCH; *next = (*next)->next) {
+        batch[count++] = *next;
+        helixPrefetchStackState(*next);
+    }
+    for (uint32_t i = 0U; i < count; i++) {
+        helixPrefetch(batch[i]->threadInfo);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        helixPrefetch((const void *)atomic_load_explicit(
+            &batch[i]->unmanagedEntrySlot, memory_order_relaxed));
+#endif
+    }
+    return count;
+}
+
+void HelixRoots_PrefetchThreads(MutatorThread *const *threads, uint32_t count) {
+    for (uint32_t i = 0U; i < count; i++) {
+        const MutatorThread *const thread = threads[i];
+        helixPrefetchStackState(thread);
+        helixPrefetch(thread->tlsSlots);
+        for (size_t at = 0U; at < sizeof(thread->registersBuffer);
+             at += HELIX_CACHE_LINE_SIZE) {
+            helixPrefetch((const char *)&thread->registersBuffer + at);
+        }
+    }
+    for (uint32_t i = 0U; i < count; i++) {
+        const MutatorThread *const thread = threads[i];
+        helixPrefetch(thread->threadInfo);
+        uintptr_t top = (uintptr_t)atomic_load_explicit(
+            &thread->gcEntryStackTop, memory_order_relaxed);
+        if (top == 0U) {
+            top = (uintptr_t)atomic_load_explicit(&thread->stackTop,
+                                                  memory_order_relaxed);
+        }
+        for (uintptr_t line = 0U; line < 4U; line++) {
+            helixPrefetch((const void *)(top + line * HELIX_CACHE_LINE_SIZE));
+        }
+        for (int slot = 0; slot < 3; slot++) {
+            helixPrefetch(thread->tlsSlots[slot]);
+        }
+    }
+}
+
 static int extractThreadStackRanges(MutatorThread *thread,
                                     StackScanRange outRanges[2],
                                     const RegistersBuffer **outRegs,
@@ -1908,19 +1973,31 @@ bool HelixRoots_ArmDeepStacksSTW(HelixHeap *heap) {
         return false;
     }
     uintptr_t total = 0;
-    HelixMutatorThreads_ForEach(thread) {
-        uintptr_t top;
-        StackScanRange ranges[2];
-        int nRanges;
-        if (helixStoppedStack(thread, &top, ranges, &nRanges)) {
-            total += helixBytesWorthATrap(thread, top, ranges, nRanges);
+    MutatorThread *thread = helixMutatorThreads;
+    while (thread != NULL && total < HelixWm_MinTotalBytes()) {
+        MutatorThread *batch[HELIX_THREAD_BATCH];
+        const uint32_t count = HelixRoots_NextThreads(&thread, batch);
+        for (uint32_t i = 0U; i < count; i++) {
+            uintptr_t top;
+            StackScanRange ranges[2];
+            int nRanges;
+            if (helixStoppedStack(batch[i], &top, ranges, &nRanges)) {
+                total += helixBytesWorthATrap(batch[i], top, ranges, nRanges);
+            }
         }
     }
     if (total < HelixWm_MinTotalBytes()) {
         return false;
     }
     bool any = false;
-    HelixMutatorThreads_ForEach(thread) { any = helixArmStack(thread) || any; }
+    thread = helixMutatorThreads;
+    while (thread != NULL) {
+        MutatorThread *batch[HELIX_THREAD_BATCH];
+        const uint32_t count = HelixRoots_NextThreads(&thread, batch);
+        for (uint32_t i = 0U; i < count; i++) {
+            any = helixArmStack(batch[i]) || any;
+        }
+    }
     return any;
 }
 #endif

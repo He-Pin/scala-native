@@ -1784,18 +1784,25 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
 // =============================================================================
 // Parallel STW Work-Stealing Root & Special-Object Scan
 // =============================================================================
-static inline MutatorThread *stealNextMutator(atomic_uintptr_t *cursor) {
+// What a scan of a stopped thread reads is rarely in a cache, so workers take
+// several threads at a time and ask for that memory early.
+static inline uint32_t stealMutators(atomic_uintptr_t *cursor, uint32_t want,
+                                     MutatorThread **batch) {
     uintptr_t cur = atomic_load_explicit(cursor, memory_order_relaxed);
     while (cur != 0U) {
+        uint32_t count = 0U;
         MutatorThread *t = (MutatorThread *)cur;
-        uintptr_t next = (uintptr_t)t->next;
-        if (atomic_compare_exchange_weak_explicit(cursor, &cur, next,
+        do {
+            batch[count++] = t;
+            t = t->next;
+        } while (t != NULL && count < want);
+        if (atomic_compare_exchange_weak_explicit(cursor, &cur, (uintptr_t)t,
                                                   memory_order_relaxed,
                                                   memory_order_relaxed)) {
-            return t;
+            return count;
         }
     }
-    return NULL;
+    return 0U;
 }
 
 static inline HelixRootNode *stealNextCustomRoot(atomic_uintptr_t *cursor) {
@@ -1960,11 +1967,18 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     // 1. Steal mutator thread stacks & registers lock-free (zero malloc).
     {
         uint64_t b0 = ctx.scannedBytes;
-        MutatorThread *thread;
-        while ((thread = stealNextMutator(&st->mutatorCursor)) != NULL) {
-            HelixRoots_ScanThreadStackWithChunking(&ctx, thread,
-                                                   hasChunkedRanges);
-            localWorkUnits++;
+        MutatorThread *batch[HELIX_THREAD_BATCH];
+        uint32_t count;
+        while ((count = stealMutators(&st->mutatorCursor, st->mutatorBatch,
+                                      batch)) != 0U) {
+            if (count > 1U) {
+                HelixRoots_PrefetchThreads(batch, count);
+            }
+            for (uint32_t i = 0U; i < count; i++) {
+                HelixRoots_ScanThreadStackWithChunking(&ctx, batch[i],
+                                                       hasChunkedRanges);
+            }
+            localWorkUnits += count;
         }
         localStackBytes += (ctx.scannedBytes - b0);
     }
@@ -2368,10 +2382,24 @@ runStwRootScanParallel(HelixHeap *heap, bool pinRegions, bool scanSpecials,
     // chunks when warm helper workers exist (zero malloc).
     size_t mutatorCount = 0U;
     size_t actualStackBytes = 0U;
-    bool hasHelpers =
-        atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire) > 0;
+    size_t largestStackBytes = 0U;
+    const size_t helpers =
+        atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire);
+    bool hasHelpers = helpers > 0U;
     bool overflow = false;
-    HelixMutatorThreads_ForEach(t) {
+    MutatorThread *nextThread = helixMutatorThreads;
+    MutatorThread *sized[HELIX_THREAD_BATCH];
+    uint32_t sizedCount = 0U;
+    for (uint32_t i = 0U;; i++) {
+        if (i == sizedCount) {
+            i = 0U;
+            sizedCount = HelixRoots_NextThreads(&nextThread, sized);
+            if (sizedCount == 0U) {
+                break;
+            }
+        }
+        MutatorThread *t = sized[i];
+        const size_t bytesBefore = actualStackBytes;
         mutatorCount++;
         if (hasHelpers && !overflow) {
             size_t avail = HELIX_STW_MAX_RANGE_CHUNKS - st.rangeChunkCount;
@@ -2386,6 +2414,9 @@ runStwRootScanParallel(HelixHeap *heap, bool pinRegions, bool scanSpecials,
         } else {
             (void)HelixRoots_CollectLargeThreadStackChunks(t, NULL, 0U, NULL,
                                                            &actualStackBytes);
+        }
+        if (actualStackBytes - bytesBefore > largestStackBytes) {
+            largestStackBytes = actualStackBytes - bytesBefore;
         }
     }
     if (hasHelpers && !overflow) {
@@ -2435,6 +2466,16 @@ runStwRootScanParallel(HelixHeap *heap, bool pinRegions, bool scanSpecials,
     if (overflow) {
         st.rangeChunkCount = 0U;
     }
+
+    // Even a batch of the deepest stacks must be a small part of the work, or
+    // one worker could end up with all deep stacks.
+    const size_t threadsPerShare =
+        largestStackBytes == 0U
+            ? 0U
+            : actualStackBytes / largestStackBytes / (8U * (1U + helpers));
+    st.mutatorBatch = threadsPerShare >= HELIX_THREAD_BATCH
+                          ? HELIX_THREAD_BATCH
+                          : (uint32_t)(threadsPerShare + 1U);
 
     size_t specialBatches =
         scanSpecials ? ((specialCount + HELIX_STW_SPECIAL_BATCH - 1U) /

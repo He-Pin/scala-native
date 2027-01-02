@@ -35,6 +35,8 @@
 static atomic_bool g_wmInitDone = false;
 static atomic_int g_wmMode = 0; // 0 off, 1 deep stacks, 2 every stack
 static atomic_uint g_wmPendingCount = 0;
+static atomic_uint_least64_t g_wmArmingPauses = 0;
+static atomic_uint_least64_t g_wmArmingNanos = 0;
 static atomic_uint_least64_t g_wmArmedCount = 0;
 static atomic_uint_least64_t g_wmFiredCount = 0;
 static atomic_uint_least64_t g_wmDisarmedCount = 0;
@@ -71,12 +73,36 @@ static void helixWmReportStats(void) {
         stderr,
         "[helix-wm] armed=%llu fired=%llu disarmed=%llu (throw=%llu) "
         "mismatch=%llu deferred=%llu surveyed_frames=%llu healed_frames=%llu "
-        "specials=%llu\n",
+        "specials=%llu arming_pauses=%llu arming_us=%llu\n",
         helixWmStat(&g_wmArmedCount), helixWmStat(&g_wmFiredCount),
         helixWmStat(&g_wmDisarmedCount), helixWmStat(&g_wmThrowDisarmedCount),
         helixWmStat(&g_wmMismatchCount), helixWmStat(&g_wmDeferredCount),
         helixWmStat(&g_wmSurveyedFrames), helixWmStat(&g_wmHealedFrames),
-        helixWmStat(&g_wmSpecialsCount));
+        helixWmStat(&g_wmSpecialsCount), helixWmStat(&g_wmArmingPauses),
+        helixWmStat(&g_wmArmingNanos) / 1000U);
+}
+
+void HelixWm_CountArming(bool pausesAgain, uint64_t nanos) {
+    helixWmCount(&g_wmArmingPauses, pausesAgain ? 1U : 0U);
+    helixWmCount(&g_wmArmingNanos, nanos);
+}
+
+// Whether the hardware compares return addresses with copies of its own, so
+// that none can be replaced. These instructions do nothing where that doesn't
+// exist.
+static bool helixWmHasShadowStack(void) {
+#if defined(__x86_64__)
+    uint64_t pointer = 0;
+    // rdsspq %rax, in bytes for assemblers that don't know it
+    __asm__ volatile(".byte 0xf3, 0x48, 0x0f, 0x1e, 0xc8" : "+a"(pointer));
+    return pointer != 0;
+#elif defined(__aarch64__)
+    register uint64_t features __asm__("x16") = 1U; // guarded control stack
+    __asm__ volatile("hint #40" : "+r"(features));  // chkfeat x16
+    return features == 0;
+#else
+    return false;
+#endif
 }
 
 static int helixWmMode(void) {
@@ -86,6 +112,11 @@ static int helixWmMode(void) {
         if (env != NULL) {
             mode =
                 env[0] == '2' ? 2 : (env[0] == '1' || strcmp(env, "true") == 0);
+        }
+        if (mode != 0 && helixWmHasShadowStack()) {
+            fprintf(stderr, "[helix-wm] off: this process runs with hardware "
+                            "checks of return addresses\n");
+            mode = 0;
         }
         int expected = 0;
         if (mode != 0 &&

@@ -469,6 +469,7 @@ void test_full_stw_pin_aware_sweep_and_recycled_gaps(void);
 void test_worker_slot_skew_oracle_and_cache_line_audit(void);
 void test_phase4_delta_to_rset_demotion(void);
 void test_stw_parallel_root_stealing_and_vt_young_clean_skip(void);
+void test_roots_of_many_threads(void);
 void test_young_promo_from_young_only_card_marks_old_delta(void);
 void test_chasing_mode_lifecycle_and_emergency_reserve_cas(void);
 void test_asymmetric_membarrier_safepoint_handshake(void);

@@ -966,6 +966,7 @@ typedef struct HelixStwRootScanState {
     size_t specialCount;
     size_t specialOldPrefix;
     size_t rangeChunkCount;
+    uint32_t mutatorBatch; // how many threads a worker takes at a time
     HelixStwRangeChunk rangeChunks[HELIX_STW_MAX_RANGE_CHUNKS];
 
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uintptr_t mutatorCursor;
@@ -1202,6 +1203,14 @@ static inline void HelixRoots_ScanAsanFakeFrames(HelixRootScanCtx *ctx,
 #endif
 HELIX_INTERNAL NO_SANITIZE void
 HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx, MutatorThread *thread);
+#define HELIX_THREAD_BATCH 8U
+// Takes up to that many threads off the list that starts with `*next`, and asks
+// for the memory that tells how deep their stacks are.
+HELIX_INTERNAL uint32_t HelixRoots_NextThreads(MutatorThread **next,
+                                               MutatorThread **batch);
+// Asks for the memory that scans of these stopped threads start with.
+HELIX_INTERNAL void HelixRoots_PrefetchThreads(MutatorThread *const *threads,
+                                               uint32_t count);
 HELIX_INTERNAL NO_SANITIZE void HelixRoots_ScanThreadStackWithChunking(
     HelixRootScanCtx *ctx, MutatorThread *thread, bool skipLargeRanges);
 HELIX_INTERNAL size_t HelixRoots_CollectLargeThreadStackChunks(

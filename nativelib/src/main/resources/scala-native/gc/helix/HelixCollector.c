@@ -748,7 +748,10 @@ void helix_stopToScanStacks(HelixHeap *heap, bool callerIsMutator) {
         HelixWm_SurveyAll(heap, /*again=*/true);
         helix_leaveUnmanagedForGcWork(switched);
         HelixSynchronizer_AcquireBlocking(callerIsMutator);
-        if (!HelixRoots_ArmDeepStacksSTW(heap)) {
+        const uint64_t armingSince = Time_current_nanos();
+        const bool pausesAgain = HelixRoots_ArmDeepStacksSTW(heap);
+        HelixWm_CountArming(pausesAgain, Time_current_nanos() - armingSince);
+        if (!pausesAgain) {
             return;
         }
         // Two short pauses instead of one that reads deep stacks

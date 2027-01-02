@@ -132,6 +132,7 @@ static const HelixTestEntry kHelixTests[] = {
      test_phase4_delta_to_rset_demotion},
     {"scaling", "test_stw_parallel_root_stealing_and_vt_young_clean_skip",
      test_stw_parallel_root_stealing_and_vt_young_clean_skip},
+    {"scaling", "test_roots_of_many_threads", test_roots_of_many_threads},
     {"scaling", "test_young_promo_from_young_only_card_marks_old_delta",
      test_young_promo_from_young_only_card_marks_old_delta},
     {"scaling", "test_chasing_mode_lifecycle_and_emergency_reserve_cas",

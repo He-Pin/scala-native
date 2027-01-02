@@ -95,6 +95,9 @@ void HelixWm_SurveyAll(HelixHeap *heap, bool again);
 // In the pause: whether there are stacks with so many new frames that it is
 // worth to end the pause, survey these and stop again. Sets the traps for it.
 bool HelixRoots_ArmDeepStacksSTW(HelixHeap *heap);
+// For the numbers at exit: what that took, and whether it was a pause of its
+// own.
+void HelixWm_CountArming(bool pausesAgain, uint64_t nanos);
 bool HelixWm_AnyPending(void);
 // What is to do with the frames that a pause left.
 typedef enum HelixWmWork {
