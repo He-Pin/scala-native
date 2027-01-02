@@ -19,8 +19,8 @@ bool HelixPreciseRootList_Append(HelixPreciseRootList *list,
 
 #if defined(HELIX_WM_SUPPORTED)
 
-// Concurrent stack scanning, opt-in with GC_HELIX_STACK_WATERMARK=1 (2 does it
-// for shallow stacks as well, for tests).
+// Concurrent stack scanning. GC_HELIX_STACK_WATERMARK=0 turns it off, 1 reports
+// at exit what it did, and 2 does it for shallow stacks as well, for tests.
 //
 // A pause scans only the frames at the top of a deep stack. The return address
 // into the first of the others is replaced by that of a handler, the trap. As
@@ -40,7 +40,8 @@ bool HelixPreciseRootList_Append(HelixPreciseRootList *list,
 // Whoever else reads return addresses has to take the trap off first: throwing
 // an exception, taking a stack trace and switching stacks do. Host code that
 // throws an exception of its own through managed frames, or leaves them with
-// longjmp, cannot be helped, which is why this is not the default.
+// longjmp, cannot be helped. Nor can debuggers and profilers, which find no
+// frames below the trap. Both need it turned off.
 //
 // The lock of a thread's state is taken in pauses too, since a thread in
 // foreign code goes on running. Its holder must not wait for a pause.

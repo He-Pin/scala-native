@@ -2810,6 +2810,8 @@ NOINLINE void test_stack_watermark(void) {
     (void)HelixRoots_InitStackMap();
     for (int mode = 2; mode > 0; mode--) {
         const int oldMode = HelixWm_SetModeForTest(mode);
+        // On unless asked otherwise
+        assert(getenv("GC_HELIX_STACK_WATERMARK") != NULL || oldMode == 1);
         wmSwitchesStacks = mode == 1;
         wmForks = mode == 2;
         HelixStackMap map = parsed;

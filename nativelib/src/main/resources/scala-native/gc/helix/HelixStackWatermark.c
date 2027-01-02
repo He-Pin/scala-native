@@ -109,19 +109,24 @@ static bool helixWmHasShadowStack(void) {
 static int helixWmMode(void) {
     if (!atomic_load_explicit(&g_wmInitDone, memory_order_acquire)) {
         const char *env = getenv("GC_HELIX_STACK_WATERMARK");
-        int mode = 0;
+        int mode = 1;
         if (env != NULL) {
             mode =
                 env[0] == '2' ? 2 : (env[0] == '1' || strcmp(env, "true") == 0);
         }
+        // Who asks for it in so many words wants to know what it did.
+        const bool reports = env != NULL && mode != 0;
         if (mode != 0 && helixWmHasShadowStack()) {
-            fprintf(stderr, "[helix-wm] off: this process runs with hardware "
-                            "checks of return addresses\n");
+            if (reports) {
+                fprintf(stderr, "[helix-wm] off: this process runs with "
+                                "hardware checks of return addresses\n");
+            }
             mode = 0;
         }
         int expected = 0;
         if (mode != 0 &&
-            atomic_compare_exchange_strong(&g_wmMode, &expected, mode)) {
+            atomic_compare_exchange_strong(&g_wmMode, &expected, mode) &&
+            reports) {
             atexit(helixWmReportStats);
         }
         atomic_store_explicit(&g_wmInitDone, true, memory_order_release);
